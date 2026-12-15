@@ -30,8 +30,7 @@
     }
   </script>
   <style>
-     
-     body {
+    body {
       background-color: #E8E5DE;
       background-image:
         radial-gradient(ellipse 75% 45% at 50% -10%, rgba(176, 141, 87, 0.22), transparent 68%),
@@ -61,8 +60,6 @@
     ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb { background: #D6D3CD; border-radius: 9999px; }
     ::-webkit-scrollbar-thumb:hover { background: #A8A29E; }
-
-    /* Ρυθμίσεις για την Εκτύπωση στον Θερμικό (80mm) */
 
     /* === WARM DARK MODE === */
     html.dark body {
@@ -117,7 +114,7 @@
     html.dark button.bg-zinc-900 { background-color: #B08D57 !important; color: #141416 !important; }
     html.dark button.bg-zinc-900:hover { background-color: #C49E65 !important; }
 
-    /* Έγχρωμα Badges (απαλές σκούρες αποχρώσεις) */
+    /* Έγχρωμα Badges */
     html.dark .bg-emerald-50 { background-color: rgba(16, 185, 129, 0.14) !important; border-color: rgba(16, 185, 129, 0.28) !important; }
     html.dark .text-emerald-700, html.dark .text-emerald-800 { color: #34D399 !important; }
     html.dark .bg-amber-50 { background-color: rgba(245, 158, 11, 0.14) !important; border-color: rgba(245, 158, 11, 0.28) !important; }
@@ -130,7 +127,7 @@
     @media print {
       body { background: #fff !important; }
 
-      /* 80mm Θερμικός Εκτυπωτής (Παραγγελίες) */
+      /* 80mm Θερμικός Εκτυπωτής (Παραγγελίες & Ταμείο Z) */
       body:not(.print-a4) * { visibility: hidden; }
       body:not(.print-a4) #printArea {
         display: block !important;
@@ -154,7 +151,6 @@
       }
       body.print-a4 #printAreaA4 * { visibility: visible !important; }
     }
-
   </style>
 </head>
 <body class="font-sans min-h-screen selection:bg-zinc-900 selection:text-white">
@@ -170,6 +166,8 @@
     const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
     let currentUser = null;
+    let initializedUserId = null;
+    let realtimeChannel = null;
     let restaurantData = null;
     let productsData = [];
     let ingredientsData = [];
@@ -181,9 +179,147 @@
     let productStatusFilter = 'ALL';
     let ingredientStatusFilter = 'ALL';
     let analyticsModalOpen = false;
-    let analyticsPeriod = 'today';   // 'today' | 'week'
-    let analyticsOrdersCache = [];   // Έγκυρες παραγγελίες 7 ημερών
+    let cancelledModalOpen = false;
+    let analyticsPeriod = 'today';   // 'today' | 'week' | 'month'
+    let analyticsOrdersCache = [];   // Έγκυρες παραγγελίες 30 ημερών
     let analyticsLoading = false;
+
+    // Ασφάλεια & αξιοπιστία ροής παραγγελιών
+    const notifiedKitchenOrderIds = new Set();
+    let ordersSyncTimer = null;
+    let isSyncingOrders = false;
+
+    // Ρυθμίσεις συσκευής (localStorage)
+    let soundMuted = localStorage.getItem('scaneat_muted') === 'true';
+    let autoPrintEnabled = localStorage.getItem('scaneat_autoprint') === 'true';
+    let realtimeStatus = 'CONNECTING'; // 'SUBSCRIBED' | 'CONNECTING' | 'DISCONNECTED'
+
+    function parseOrderItems(rawItems) {
+      if (Array.isArray(rawItems)) return rawItems;
+      if (typeof rawItems === 'string' && rawItems.trim() !== '') {
+        try {
+          const parsed = JSON.parse(rawItems);
+          return Array.isArray(parsed) ? parsed : [];
+        } catch (err) {
+          console.warn('Σφάλμα parsing items παραγγελίας:', err);
+          return [];
+        }
+      }
+      return [];
+    }
+
+    function getOrdersQueryCutoffIso(retentionHours) {
+      const startOfToday = new Date();
+      startOfToday.setHours(0, 0, 0, 0);
+      const retentionCutoff = new Date(Date.now() - (retentionHours || 12) * 60 * 60 * 1000);
+      return (retentionCutoff < startOfToday ? retentionCutoff : startOfToday).toISOString();
+    }
+
+    function isWithinRetention(createdAt) {
+      const retentionHours = restaurantData?.orders_retention_hours || 12;
+      return ((Date.now() - new Date(createdAt).getTime()) / (1000 * 60 * 60)) <= retentionHours;
+    }
+
+    function isToday(createdAt) {
+      const startOfToday = new Date();
+      startOfToday.setHours(0, 0, 0, 0);
+      return new Date(createdAt) >= startOfToday;
+    }
+
+    function handleKitchenOrderAlert(order) {
+      if (!order || !order.id) return;
+      if (!isOrderReadyForKitchen(order)) return;
+      if (order.prep_status === 'CANCELLED' || order.prep_status === 'COMPLETED') return;
+      if (notifiedKitchenOrderIds.has(order.id)) return;
+
+      notifiedKitchenOrderIds.add(order.id);
+      playNotificationSound();
+      if (autoPrintEnabled) {
+        printOrderReceipt(order);
+      }
+    }
+
+    function markExistingOrdersAsNotified(ordersList) {
+      (ordersList || []).forEach(o => {
+        if (o && o.id && isOrderReadyForKitchen(o)) {
+          notifiedKitchenOrderIds.add(o.id);
+        }
+      });
+    }
+
+    function startOrdersSyncLoop() {
+      if (ordersSyncTimer) clearInterval(ordersSyncTimer);
+      ordersSyncTimer = setInterval(() => {
+        if (currentUser && restaurantData && navigator.onLine) {
+          syncOrdersFallback(false);
+        }
+      }, 8000);
+    }
+
+    async function syncOrdersFallback(forceRender = false) {
+      if (!currentUser || !restaurantData || isSyncingOrders) return;
+      isSyncingOrders = true;
+
+      try {
+        const retentionHours = restaurantData.orders_retention_hours || 12;
+        const sinceIso = getOrdersQueryCutoffIso(retentionHours);
+
+        const { data: ordData, error } = await db
+          .from('orders')
+          .select('*')
+          .eq('restaurant_id', restaurantData.id)
+          .gte('created_at', sinceIso)
+          .order('created_at', { ascending: false });
+
+        if (error || !ordData) return;
+
+        let hasChanges = forceRender;
+        const prevById = new Map(ordersData.map(o => [o.id, o]));
+
+        if (ordData.length !== ordersData.length) {
+          hasChanges = true;
+        }
+
+        for (const incoming of ordData) {
+          const prev = prevById.get(incoming.id);
+          if (!prev) {
+            hasChanges = true;
+            handleKitchenOrderAlert(incoming);
+          } else {
+            const statusChanged =
+              prev.prep_status !== incoming.prep_status ||
+              prev.payment_status !== incoming.payment_status ||
+              prev.total_amount !== incoming.total_amount;
+
+            if (statusChanged) {
+              hasChanges = true;
+            }
+
+            if (isOrderReadyForKitchen(incoming) && !notifiedKitchenOrderIds.has(incoming.id)) {
+              handleKitchenOrderAlert(incoming);
+            }
+          }
+        }
+
+        ordersData = ordData;
+
+        if (hasChanges) {
+          if (activeTab === 'orders') renderOrdersTab();
+          if (selectedOrderId !== null) renderOrderModal();
+          if (cancelledModalOpen) renderCancelledModal();
+        }
+      } catch (err) {
+        console.warn('Σφάλμα στο fallback sync παραγγελιών:', err);
+      } finally {
+        isSyncingOrders = false;
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && currentUser && restaurantData) {
+        syncOrdersFallback(true);
+      }
+    });
 
     // Minimal SVG Icons
     const Icons = {
@@ -208,6 +344,7 @@
       moon: `<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
       volumeOn: `<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`,
       volumeOff: `<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>`,
+      ban: `<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></svg>`,
     };
 
     // === THEME TOGGLE (LIGHT / DARK) ===
@@ -248,26 +385,43 @@
       return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
     }
 
+    function normalizeCat(s) {
+      return String(s || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[–—-]/g, '-')
+        .replace(/\s*-\s*/g, '-')
+        .replace(/\s+/g, ' ');
+    }
+
     function formatTime24(dateStr) {
       return new Date(dateStr).toLocaleTimeString('el-GR', { hour: '2-digit', minute: '2-digit', hour12: false });
     }
 
-    // Ζωντανός Χρόνος Αναμονής (Badge σε λεπτά)
-    function getElapsedBadge(createdAt, status) {
-      if (status === 'COMPLETED' || status === 'CANCELLED') return '';
-      const mins = Math.max(0, Math.floor((Date.now() - new Date(createdAt).getTime()) / 60000));
-      let colorClass = 'bg-zinc-100 text-zinc-600 border-zinc-200/80';
-      if (mins >= 25) colorClass = 'bg-red-50 text-red-700 border-red-200/80 animate-pulse';
-      else if (mins >= 15) colorClass = 'bg-amber-50 text-amber-700 border-amber-200/80';
-
-      return `<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold border tabular-nums ${colorClass}">${mins}'</span>`;
+    function getElapsedStyle(mins) {
+      if (mins >= 25) return 'bg-red-50 text-red-700 border-red-200/80 animate-pulse';
+      if (mins >= 15) return 'bg-amber-50 text-amber-700 border-amber-200/80';
+      return 'bg-zinc-100 text-zinc-600 border-zinc-200/80';
     }
 
-    // Αυτόματη ανανέωση των timers κάθε 30 δευτερόλεπτα
+    // Ζωντανός Χρόνος Αναμονής (Badge σε λεπτά με in-place update χωρίς χάσιμο scroll)
+    function getElapsedBadge(createdAt, status) {
+      if (status === 'COMPLETED' || status === 'CANCELLED') return '';
+      const ts = new Date(createdAt).getTime();
+      const mins = Math.max(0, Math.floor((Date.now() - ts) / 60000));
+      return `<span data-elapsed-ts="${ts}" class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold border tabular-nums ${getElapsedStyle(mins)}">${mins}'</span>`;
+    }
+
+    // Ανανέωση ΜΟΝΟ των timers κάθε 30s χωρίς re-render των στηλών (δεν χάνεται το scroll)
     setInterval(() => {
-      if (currentUser && activeTab === 'orders' && ordersData.length > 0) {
-        renderOrdersTab();
-      }
+      if (!currentUser || activeTab !== 'orders') return;
+      document.querySelectorAll('[data-elapsed-ts]').forEach(el => {
+        const ts = Number(el.getAttribute('data-elapsed-ts'));
+        if (!ts) return;
+        const mins = Math.max(0, Math.floor((Date.now() - ts) / 60000));
+        el.textContent = `${mins}'`;
+        el.className = `inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold border tabular-nums ${getElapsedStyle(mins)}`;
+      });
     }, 30000);
 
     // Επιστρέφει true ΜΟΝΟ αν η παραγγελία πρέπει να μπει στην κουζίνα (Μετρητά ή Πληρωμένη Κάρτα)
@@ -278,7 +432,6 @@
       return true;
     }
 
-    // Βοηθητική για rendering της μπάρας των 3 KPIs
     function renderKpiBar(items) {
       const kpiContainer = document.getElementById('kpiContainer');
       if (!kpiContainer) return;
@@ -302,9 +455,7 @@
       }).join('');
     }
 
-    let soundMuted = localStorage.getItem('scaneat_muted') === 'true';
-    let realtimeStatus = 'CONNECTING'; // 'SUBSCRIBED' | 'CONNECTING' | 'DISCONNECTED'
-
+    // === CONTROLS: SOUND, AUTO-PRINT, STORE OPEN/CLOSED, LIVE BADGE ===
     function updateSoundButton() {
       const btn = document.getElementById('soundToggleBtn');
       if (!btn) return;
@@ -320,10 +471,79 @@
       localStorage.setItem('scaneat_muted', String(soundMuted));
       updateSoundButton();
       if (!soundMuted) {
-        playNotificationSound(true); // Ξεκλειδώνει το Web Audio API & κάνει test beep
+        playNotificationSound(true);
         showToast('Ο ήχος ειδοποιήσεων ενεργοποιήθηκε.');
       } else {
         showToast('Ο ήχος ειδοποιήσεων είναι σε σίγαση.');
+      }
+    };
+
+    function updateAutoPrintButton() {
+      const btn = document.getElementById('autoPrintToggleBtn');
+      if (!btn) return;
+      btn.innerHTML = `${Icons.printer}<span class="hidden md:inline text-[11px] font-semibold">${autoPrintEnabled ? 'Auto-Print ON' : 'Auto-Print OFF'}</span>`;
+      btn.title = autoPrintEnabled
+        ? 'Αυτόματη εκτύπωση ΕΝΕΡΓΗ σε αυτή τη συσκευή (Κλικ για απενεργοποίηση)'
+        : 'Αυτόματη εκτύπωση ΑΝΕΝΕΡΓΗ σε αυτή τη συσκευή (Κλικ για ενεργοποίηση)';
+      btn.className = autoPrintEnabled
+        ? 'inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/25 transition-colors'
+        : 'inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-zinc-800 border border-transparent text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200 transition-colors';
+    }
+
+    window.toggleAutoPrint = function() {
+      autoPrintEnabled = !autoPrintEnabled;
+      localStorage.setItem('scaneat_autoprint', String(autoPrintEnabled));
+      updateAutoPrintButton();
+      showToast(autoPrintEnabled
+        ? 'Αυτόματη εκτύπωση ΕΝΕΡΓΗ σε αυτή τη συσκευή.'
+        : 'Αυτόματη εκτύπωση ΑΝΕΝΕΡΓΗ σε αυτή τη συσκευή.');
+    };
+
+    function updateStoreStatusButton() {
+      const btn = document.getElementById('storeStatusBtn');
+      if (!btn || !restaurantData) return;
+      const isOpen = restaurantData.is_accepting_orders !== false;
+      btn.classList.remove('hidden');
+      if (isOpen) {
+        btn.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-400"></span><span class="hidden sm:inline">Ανοιχτό</span>`;
+        btn.className = 'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-xs font-semibold text-emerald-400 hover:bg-emerald-500/25 transition-colors';
+        btn.title = 'Το κατάστημα δέχεται online παραγγελίες (Κλικ για παύση)';
+      } else {
+        btn.innerHTML = `<span class="w-2 h-2 rounded-full bg-red-500 animate-pulse"></span><span class="hidden sm:inline">Κλειστό</span>`;
+        btn.className = 'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-red-500/20 border border-red-500/40 text-xs font-semibold text-red-400 hover:bg-red-500/30 transition-colors';
+        btn.title = 'Οι online παραγγελίες είναι σε παύση (Κλικ για άνοιγμα)';
+      }
+    }
+
+    window.toggleStoreOpen = async function() {
+      if (!restaurantData) return;
+      const currentOpen = restaurantData.is_accepting_orders !== false;
+      const nextOpen = !currentOpen;
+
+      if (!nextOpen) {
+        const ok = confirm('Να σταματήσουν προσωρινά οι online παραγγελίες στο site;');
+        if (!ok) return;
+      }
+
+      restaurantData = { ...restaurantData, is_accepting_orders: nextOpen };
+      updateStoreStatusButton();
+      if (activeTab === 'orders') renderOrdersTab();
+
+      const { error } = await db
+        .from('restaurants')
+        .update({ is_accepting_orders: nextOpen })
+        .eq('id', restaurantData.id);
+
+      if (error) {
+        restaurantData = { ...restaurantData, is_accepting_orders: currentOpen };
+        updateStoreStatusButton();
+        if (activeTab === 'orders') renderOrdersTab();
+        showToast('Αποτυχία αλλαγής κατάστασης καταστήματος.');
+        console.error('toggleStoreOpen error:', error);
+      } else {
+        showToast(nextOpen
+          ? 'Το κατάστημα είναι πλέον ΑΝΟΙΧΤΟ για online παραγγελίες.'
+          : 'Οι online παραγγελίες τέθηκαν σε ΠΑΥΣΗ.');
       }
     };
 
@@ -348,10 +568,12 @@
       }
     }
 
-    window.addEventListener('online', updateLiveIndicator);
+    window.addEventListener('online', () => {
+      updateLiveIndicator();
+      if (currentUser && restaurantData) syncOrdersFallback(true);
+    });
     window.addEventListener('offline', updateLiveIndicator);
 
-    // Ηχητική Ειδοποίηση μέσω Web Audio API
     function playNotificationSound(forceTest = false) {
       if (soundMuted && !forceTest) return;
       try {
@@ -375,7 +597,7 @@
       }
     }
 
-    // Συνάρτηση Εκτύπωσης (Θερμικός 80mm — καθαρό μαύρο, χωρίς emojis)
+    // Εκτύπωση Θερμικού 80mm
     window.printOrderReceipt = function(order) {
       let printDiv = document.getElementById('printArea');
       if (!printDiv) {
@@ -387,8 +609,7 @@
       const dateObj = new Date(order.created_at);
       const timeString = dateObj.toLocaleTimeString('el-GR', { hour: '2-digit', minute: '2-digit', hour12: false });
       const dateString = dateObj.toLocaleDateString('el-GR');
-
-      let itemsArray = typeof order.items === 'string' ? JSON.parse(order.items) : (order.items || []);
+      const itemsArray = parseOrderItems(order.items);
 
       let itemsHtml = '';
       itemsArray.forEach(item => {
@@ -400,26 +621,19 @@
             <div style="display: flex; justify-content: space-between; font-size: 16px; font-weight: bold; line-height: 1.25;">
               <div style="flex-grow: 1;">
                 <span style="display: inline-block; width: 28px; font-weight: 900;">${item.quantity}x</span>
-                ${item.name}
+                ${escapeHtml(item.name)}
               </div>
-              <div style="white-space: nowrap; padding-left: 10px;">
-                €${lineTotal}
-              </div>
+              <div style="white-space: nowrap; padding-left: 10px;">€${lineTotal}</div>
             </div>
             ${item.removedIngredients && item.removedIngredients.length > 0 ?
-              `<div style="font-size: 13px; font-weight: 700; margin-left: 30px; margin-top: 2px;">
-                - Χωρίς: ${item.removedIngredients.join(', ')}
-              </div>` : ''}
+              `<div style="font-size: 13px; font-weight: 700; margin-left: 30px; margin-top: 2px;">- Χωρίς: ${escapeHtml(item.removedIngredients.join(', '))}</div>` : ''}
             ${item.itemNote ?
-              `<div style="font-size: 13px; font-style: italic; margin-left: 30px; margin-top: 2px;">
-                * ${item.itemNote}
-              </div>` : ''}
+              `<div style="font-size: 13px; font-style: italic; margin-left: 30px; margin-top: 2px;">* ${escapeHtml(item.itemNote)}</div>` : ''}
           </div>
         `;
       });
 
       const shopName = restaurantData && restaurantData.name ? restaurantData.name : 'ΠΑΡΑΓΓΕΛΙΑ';
-
       let orderTypeBanner = '';
       let customerDetails = '';
 
@@ -427,19 +641,19 @@
         orderTypeBanner = 'DELIVERY';
         customerDetails = `
           <div style="margin-top: 10px; font-size: 15px; text-align: left; padding: 8px; border: 1.5px dashed #000; line-height: 1.4;">
-            <strong>Ονομ/νυμο:</strong> ${order.customer_last_name || '-'}<br>
-            <strong>Διεύθυνση:</strong> ${order.customer_address || 'Δεν δηλώθηκε'}<br>
-            <strong>Τηλέφωνο:</strong> ${order.customer_phone || '-'}
+            <strong>Ονομ/νυμο:</strong> ${escapeHtml(order.customer_last_name || '-')}<br>
+            <strong>Διεύθυνση:</strong> ${escapeHtml(order.customer_address || 'Δεν δηλώθηκε')}<br>
+            <strong>Τηλέφωνο:</strong> ${escapeHtml(order.customer_phone || '-')}
           </div>`;
       } else if (order.order_type === 'DINE_IN' || order.table_number) {
-        orderTypeBanner = `ΤΡΑΠΕΖΙ: ${order.table_number || '-'}`;
+        orderTypeBanner = `ΤΡΑΠΕΖΙ: ${escapeHtml(order.table_number || '-')}`;
         if (order.customer_last_name) {
-          customerDetails = `<div style="margin-top: 10px; font-size: 15px;"><strong>Όνομα:</strong> ${order.customer_last_name}</div>`;
+          customerDetails = `<div style="margin-top: 10px; font-size: 15px;"><strong>Όνομα:</strong> ${escapeHtml(order.customer_last_name)}</div>`;
         }
       } else {
         orderTypeBanner = 'ΠΑΚΕΤΟ (TAKEAWAY)';
         if (order.customer_last_name) {
-          customerDetails = `<div style="margin-top: 10px; font-size: 15px;"><strong>Όνομα:</strong> ${order.customer_last_name}</div>`;
+          customerDetails = `<div style="margin-top: 10px; font-size: 15px;"><strong>Όνομα:</strong> ${escapeHtml(order.customer_last_name)}</div>`;
         }
       }
 
@@ -450,25 +664,17 @@
 
       printDiv.innerHTML = `
         <div style="text-align: center; padding-bottom: 12px; border-bottom: 2px dashed #000; margin-bottom: 14px;">
-          <h1 style="font-size: 26px; font-weight: 900; margin: 0; text-transform: uppercase; color: #000;">${shopName}</h1>
-          <p style="font-size: 16px; font-weight: 800; margin: 6px 0 0 0; color: #000; letter-spacing: 0.5px;">
-            ${dateString} &nbsp;|&nbsp; ${timeString}
-          </p>
+          <h1 style="font-size: 26px; font-weight: 900; margin: 0; text-transform: uppercase; color: #000;">${escapeHtml(shopName)}</h1>
+          <p style="font-size: 16px; font-weight: 800; margin: 6px 0 0 0; color: #000; letter-spacing: 0.5px;">${dateString} &nbsp;|&nbsp; ${timeString}</p>
         </div>
 
         <div style="text-align: center; margin-bottom: 18px;">
-          <h2 style="font-size: 44px; font-weight: 900; margin: 0 0 12px 0; line-height: 1; color: #000;">
-            #${order.daily_order_number || order.id}
-          </h2>
-          <div style="background-color: #fff; color: #000; border: 3px solid #000; padding: 8px 6px; font-size: 22px; font-weight: 900; letter-spacing: 1px; border-radius: 4px;">
-            ${orderTypeBanner}
-          </div>
+          <h2 style="font-size: 44px; font-weight: 900; margin: 0 0 12px 0; line-height: 1; color: #000;">#${order.daily_order_number || order.id}</h2>
+          <div style="background-color: #fff; color: #000; border: 3px solid #000; padding: 8px 6px; font-size: 22px; font-weight: 900; letter-spacing: 1px; border-radius: 4px;">${orderTypeBanner}</div>
           ${customerDetails}
         </div>
 
-        <div style="margin-bottom: 14px;">
-          ${itemsHtml}
-        </div>
+        <div style="margin-bottom: 14px;">${itemsHtml}</div>
 
         <div style="border-top: 2px dashed #000; padding-top: 12px;">
           ${Number(order.delivery_fee) > 0 ? `
@@ -477,7 +683,7 @@
               <span>€${(Number(order.total_amount) - Number(order.delivery_fee)).toFixed(2)}</span>
             </div>
             <div style="display: flex; justify-content: space-between; font-size: 15px; font-weight: 700; margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid #000;">
-              <span>Διανομή ${zoneDisplay ? `(${zoneDisplay})` : ''}</span>
+              <span>Διανομή ${zoneDisplay ? `(${escapeHtml(zoneDisplay)})` : ''}</span>
               <span>€${Number(order.delivery_fee).toFixed(2)}</span>
             </div>
           ` : ''}
@@ -492,12 +698,13 @@
           </div>
           ${order.notes ?
             `<div style="margin-top: 12px; font-size: 14px; font-weight: 700; padding: 8px; border: 2px solid #000; border-radius: 4px;">
-              <strong>Σχόλιο Πελάτη:</strong><br>${order.notes}
+              <strong>Σχόλιο Πελάτη:</strong><br>${escapeHtml(order.notes)}
             </div>` : ''}
           <p style="text-align: center; font-size: 12px; margin-top: 22px; font-weight: 800; letter-spacing: 1px;">ΚΑΛΗ ΟΡΕΞΗ</p>
         </div>
       `;
 
+      document.body.classList.remove('print-a4');
       window.print();
     };
 
@@ -506,82 +713,90 @@
       if (order) printOrderReceipt(order);
     };
 
-    // Κλείσιμο modal με Escape
-   document.addEventListener('keydown', (e) => {
+    document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         if (selectedOrderId !== null) closeOrderModal();
         if (analyticsModalOpen) closeAnalyticsModal();
+        if (cancelledModalOpen) closeCancelledModal();
       }
     });
 
-    async function init() {
-      const { data: { session } } = await db.auth.getSession();
-
-      if (session) {
-        currentUser = session.user;
-        renderDashboardPlaceholder();
-        fetchRestaurantData();
-      } else {
-        renderLogin();
+    function setupRealtimeChannel() {
+      if (realtimeChannel) {
+        db.removeChannel(realtimeChannel);
+        realtimeChannel = null;
       }
 
-      db.auth.onAuthStateChange((_event, session) => {
-        if (session) {
-          currentUser = session.user;
-          renderDashboardPlaceholder();
-          fetchRestaurantData();
-        } else {
-          currentUser = null;
-          selectedOrderId = null;
-          renderOrderModal();
-          renderLogin();
-        }
-      });
-
-      // Real-time Updates
-      db.channel('system-updates')
+      realtimeChannel = db.channel('system-updates')
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'restaurants' }, (payload) => {
+          if (restaurantData && Number(payload.new.id) === Number(restaurantData.id)) {
+            restaurantData = payload.new;
+            updateStoreStatusButton();
+            if (activeTab === 'products') renderProducts();
+            if (activeTab === 'orders') renderOrdersTab();
+          }
+        })
         .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'menu_items' }, (payload) => {
-          productsData = productsData.map(p => p.id === payload.new.id ? payload.new : p);
-          if (activeTab === 'products') renderProducts();
+          if (restaurantData && Number(payload.new.restaurant_id) === Number(restaurantData.id)) {
+            productsData = productsData.map(p => p.id === payload.new.id ? payload.new : p);
+            if (activeTab === 'products') renderProducts();
+          }
         })
         .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'ingredients' }, (payload) => {
-          ingredientsData = ingredientsData.map(i => i.id === payload.new.id ? payload.new : i);
-          if (activeTab === 'ingredients') renderIngredientsTab();
-          if (activeTab === 'products') renderProducts();
+          if (restaurantData && Number(payload.new.restaurant_id) === Number(restaurantData.id)) {
+            ingredientsData = ingredientsData.map(i => i.id === payload.new.id ? payload.new : i);
+            if (activeTab === 'ingredients') renderIngredientsTab();
+            if (activeTab === 'products') renderProducts();
+          }
         })
         .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, (payload) => {
           const newOrder = payload.new;
-          if (restaurantData && newOrder.restaurant_id === restaurantData.id) {
-            ordersData.unshift(newOrder);
-            if (isOrderReadyForKitchen(newOrder)) {
-              playNotificationSound();
-              printOrderReceipt(newOrder);
+          if (restaurantData && Number(newOrder.restaurant_id) === Number(restaurantData.id)) {
+            if (!ordersData.some(o => o.id === newOrder.id)) {
+              ordersData.unshift(newOrder);
             }
+            handleKitchenOrderAlert(newOrder);
             if (activeTab === 'orders') renderOrdersTab();
           }
         })
         .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'orders' }, (payload) => {
           const updatedOrder = payload.new;
-          if (restaurantData && updatedOrder.restaurant_id === restaurantData.id) {
-            const prevOrder = ordersData.find(o => o.id === updatedOrder.id);
-            if (prevOrder) {
+          if (restaurantData && Number(updatedOrder.restaurant_id) === Number(restaurantData.id)) {
+            const exists = ordersData.some(o => o.id === updatedOrder.id);
+            if (exists) {
               ordersData = ordersData.map(o => o.id === updatedOrder.id ? updatedOrder : o);
             } else {
               ordersData.unshift(updatedOrder);
             }
-
-            const justPaidByCard =
-              updatedOrder.payment_method === 'CARD' &&
-              updatedOrder.payment_status === 'PAID' &&
-              (!prevOrder || prevOrder.payment_status !== 'PAID');
-
-            if (justPaidByCard) {
-              playNotificationSound();
-              printOrderReceipt(updatedOrder);
-            }
-
+            handleKitchenOrderAlert(updatedOrder);
             if (activeTab === 'orders') renderOrdersTab();
             if (selectedOrderId === updatedOrder.id) renderOrderModal();
+            if (cancelledModalOpen) renderCancelledModal();
+          }
+        })
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'reservations' }, (payload) => {
+          const newRes = payload.new;
+          if (restaurantData && Number(newRes.restaurant_id) === Number(restaurantData.id)) {
+            if (!reservationsData.some(r => r.id === newRes.id)) {
+              reservationsData.unshift(newRes);
+              playNotificationSound();
+              showToast(`Νέα κράτηση: ${newRes.name}`);
+            }
+            if (activeTab === 'reservations') renderReservationsTab();
+          }
+        })
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'reservations' }, (payload) => {
+          const updRes = payload.new;
+          if (restaurantData && Number(updRes.restaurant_id) === Number(restaurantData.id)) {
+            reservationsData = reservationsData.map(r => r.id === updRes.id ? updRes : r);
+            if (activeTab === 'reservations') renderReservationsTab();
+          }
+        })
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'reservations' }, (payload) => {
+          const delId = payload.old?.id;
+          if (delId) {
+            reservationsData = reservationsData.filter(r => r.id !== delId);
+            if (activeTab === 'reservations') renderReservationsTab();
           }
         })
         .subscribe((status) => {
@@ -590,6 +805,40 @@
           else realtimeStatus = 'CONNECTING';
           updateLiveIndicator();
         });
+    }
+
+    function init() {
+      db.auth.onAuthStateChange((_event, session) => {
+        if (session && session.user) {
+          currentUser = session.user;
+          // Αποφυγή reset οθόνης & διπλού fetch σε TOKEN_REFRESHED
+          if (initializedUserId === session.user.id) return;
+          initializedUserId = session.user.id;
+          renderDashboardPlaceholder();
+          fetchRestaurantData();
+          setupRealtimeChannel();
+        } else {
+          currentUser = null;
+          initializedUserId = null;
+          restaurantData = null;
+          ordersData = [];
+          notifiedKitchenOrderIds.clear();
+          if (ordersSyncTimer) {
+            clearInterval(ordersSyncTimer);
+            ordersSyncTimer = null;
+          }
+          if (realtimeChannel) {
+            db.removeChannel(realtimeChannel);
+            realtimeChannel = null;
+          }
+          selectedOrderId = null;
+          analyticsModalOpen = false;
+          cancelledModalOpen = false;
+          const modalRoot = document.getElementById('modalRoot');
+          if (modalRoot) modalRoot.innerHTML = '';
+          renderLogin();
+        }
+      });
     }
 
     function renderLogin() {
@@ -645,23 +894,20 @@
       app.innerHTML = `
         <div class="min-h-screen pb-16">
           <nav class="bg-[#141416] border-b border-[#B08D57]/30 sticky top-0 z-20 shadow-sm">
-            <div class="max-w-[1440px] mx-auto px-5 sm:px-8 h-16 flex items-center justify-between">
-              <div class="flex items-center gap-3" id="navBrand">
-                <span class="font-serif text-xl font-bold text-white tracking-wide">Φόρτωση...</span>
+            <div class="max-w-[1440px] mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-2">
+              <div class="flex items-center gap-3 min-w-0" id="navBrand">
+                <span class="font-serif text-xl font-bold text-white tracking-wide truncate">Φόρτωση...</span>
               </div>
-              <div class="flex items-center gap-2.5">
+              <div class="flex items-center gap-2">
+                <button id="storeStatusBtn" onclick="toggleStoreOpen()" class="hidden"></button>
                 <div id="liveStatusBadge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] font-semibold text-amber-400">
                   <span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
                   <span class="hidden sm:inline">Σύνδεση...</span>
                 </div>
-                <span class="text-xs font-medium text-zinc-400 hidden md:block">${currentUser ? currentUser.email : ''}</span>
-                <button id="soundToggleBtn" onclick="toggleSound()" class="p-2 rounded-lg bg-zinc-800 ${soundMuted ? 'text-zinc-500 hover:text-zinc-200' : 'text-emerald-400 hover:text-emerald-300'} hover:bg-zinc-700 transition-colors" aria-label="Ήχος">
-                  ${soundMuted ? Icons.volumeOff : Icons.volumeOn}
-                </button>
-                <button id="themeToggleBtn" onclick="toggleTheme()" class="p-2 rounded-lg bg-zinc-800 text-[#B08D57] hover:bg-zinc-700 hover:text-white transition-colors" aria-label="Εναλλαγή Θέματος">
-                  ${document.documentElement.classList.contains('dark') ? Icons.sun : Icons.moon}
-                </button>
-                <button onclick="db.auth.signOut()" class="text-xs font-semibold bg-zinc-800 text-zinc-200 px-3.5 py-2 rounded-lg hover:bg-zinc-700 hover:text-white transition-colors">
+                <button id="autoPrintToggleBtn" onclick="toggleAutoPrint()" aria-label="Αυτόματη Εκτύπωση"></button>
+                <button id="soundToggleBtn" onclick="toggleSound()" aria-label="Ήχος"></button>
+                <button id="themeToggleBtn" onclick="toggleTheme()" class="p-2 rounded-lg bg-zinc-800 text-[#B08D57] hover:bg-zinc-700 hover:text-white transition-colors" aria-label="Εναλλαγή Θέματος"></button>
+                <button onclick="db.auth.signOut()" class="text-xs font-semibold bg-zinc-800 text-zinc-200 px-3 py-2 rounded-lg hover:bg-zinc-700 hover:text-white transition-colors">
                   Έξοδος
                 </button>
               </div>
@@ -698,6 +944,12 @@
         </div>
       `;
 
+      // Συγχρονισμός όλων των navbar indicators αμέσως μόλις χτιστεί το DOM
+      updateThemeToggleIcon();
+      updateSoundButton();
+      updateAutoPrintButton();
+      updateLiveIndicator();
+
       const searchInput = document.getElementById('searchInput');
       if (searchInput) {
         searchInput.addEventListener('input', (e) => {
@@ -710,12 +962,12 @@
       }
     }
 
-    updateThemeToggleIcon();
-    updateSoundButton();
-    updateLiveIndicator();
-
     async function fetchRestaurantData() {
-      const { data: restData, error: restError } = await db.from("restaurants").select("*").eq("owner_id", currentUser.id).single();
+      const { data: restData, error: restError } = await db
+        .from("restaurants")
+        .select("*")
+        .eq("owner_id", currentUser.id)
+        .single();
 
       if (restError || !restData) {
         document.getElementById('dashboardContent').innerHTML = `<div class="py-20 text-center text-sm font-semibold text-zinc-500">Δεν βρέθηκε κατάστημα.</div>`;
@@ -724,27 +976,28 @@
 
       restaurantData = restData;
       document.getElementById('navBrand').innerHTML = `
-        <span class="font-serif text-xl font-bold text-white tracking-wide">${restaurantData.name}</span>
-        <span class="text-[10px] font-bold uppercase tracking-[0.2em] text-[#B08D57] bg-[#B08D57]/15 px-2 py-0.5 rounded">Admin</span>
+        <span class="font-serif text-xl font-bold text-white tracking-wide truncate">${escapeHtml(restaurantData.name)}</span>
+        <span class="text-[10px] font-bold uppercase tracking-[0.2em] text-[#B08D57] bg-[#B08D57]/15 px-2 py-0.5 rounded shrink-0">Admin</span>
       `;
+      updateStoreStatusButton();
+
+      const retentionHours = restData.orders_retention_hours || 12;
+      const sinceIso = getOrdersQueryCutoffIso(retentionHours);
 
       const [{ data: menuData }, { data: ingData }, { data: rData }, { data: ordData }] = await Promise.all([
         db.from("menu_items").select("*").eq("restaurant_id", restData.id).order("sort_order", { ascending: true }).order("id", { ascending: true }),
         db.from("ingredients").select("*").eq("restaurant_id", restData.id).order("name", { ascending: true }),
         db.from("reservations").select("*").eq("restaurant_id", restData.id).order('date', { ascending: false }),
-        db.from("orders").select("*").eq("restaurant_id", restData.id).order('created_at', { ascending: false })
+        db.from("orders").select("*").eq("restaurant_id", restData.id).gte('created_at', sinceIso).order('created_at', { ascending: false })
       ]);
 
       productsData = menuData || [];
       ingredientsData = ingData || [];
       reservationsData = rData || [];
+      ordersData = ordData || [];
+      markExistingOrdersAsNotified(ordersData);
 
-      const retentionHours = restData.orders_retention_hours || 12;
-      const now = new Date();
-      if (ordData) {
-        ordersData = ordData.filter(o => ((now - new Date(o.created_at)) / (1000 * 60 * 60)) <= retentionHours);
-      }
-
+      startOrdersSyncLoop();
       document.getElementById('topBar').classList.remove('hidden');
 
       const resTab = document.getElementById('tab-reservations');
@@ -795,7 +1048,7 @@
     };
 
     // =========================================================================
-    // TAB: ΠΑΡΑΓΓΕΛΙΕΣ (e-food style compact clickable rows + Classy Modal)
+    // TAB: ΠΑΡΑΓΓΕΛΙΕΣ
     // =========================================================================
     function getPaymentPill(order, compact = false) {
       if (order.payment_method === 'CARD') {
@@ -824,16 +1077,19 @@
     function renderOrdersTab() {
       const content = document.getElementById('dashboardContent');
 
-      const allKitchenOrders = ordersData.filter(isOrderReadyForKitchen);
-      const activeCount = allKitchenOrders.filter(o => o.prep_status !== 'COMPLETED' && o.prep_status !== 'CANCELLED').length;
-      const completedCount = allKitchenOrders.filter(o => o.prep_status === 'COMPLETED').length;
-      const todayRevenue = allKitchenOrders
-        .filter(o => o.prep_status !== 'CANCELLED')
-        .reduce((sum, o) => sum + Number(o.total_amount || 0), 0);
+      // Για το Kanban κρατάμε το παράθυρο retention_hours
+      const retentionKitchenOrders = ordersData.filter(o => isOrderReadyForKitchen(o) && isWithinRetention(o.created_at));
+      const cancelledOrders = retentionKitchenOrders.filter(o => o.prep_status === 'CANCELLED');
 
-     renderKpiBar([
+      // Για τα KPIs της ημέρας χρησιμοποιούμε αυστηρά >= 00:00 (100% ταύτιση με Analytics -> Σήμερα)
+      const todayValidOrders = ordersData.filter(o => isOrderReadyForKitchen(o) && isToday(o.created_at) && o.prep_status !== 'CANCELLED');
+      const activeCount = retentionKitchenOrders.filter(o => o.prep_status !== 'COMPLETED' && o.prep_status !== 'CANCELLED').length;
+      const completedTodayCount = todayValidOrders.filter(o => o.prep_status === 'COMPLETED').length;
+      const todayRevenue = todayValidOrders.reduce((sum, o) => sum + Number(o.total_amount || 0), 0);
+
+      renderKpiBar([
         { label: 'Ενεργές Παραγγελίες', value: activeCount, borderClass: 'border-l-[#B08D57]', sub: 'Σε εξέλιξη' },
-        { label: 'Ολοκληρωμένες Σήμερα', value: completedCount, borderClass: 'border-l-emerald-600', sub: 'Παραδόθηκαν' },
+        { label: 'Ολοκληρωμένες Σήμερα', value: completedTodayCount, borderClass: 'border-l-emerald-600', sub: 'Παραδόθηκαν' },
         {
           label: 'Σημερινός Τζίρος',
           value: `€${todayRevenue.toFixed(2)}`,
@@ -852,7 +1108,7 @@
         return num.includes(normSearch) || name.includes(normSearch) || phone.includes(normSearch);
       };
 
-      const kitchenOrders = allKitchenOrders.filter(matchesSearch);
+      const kitchenOrders = retentionKitchenOrders.filter(matchesSearch);
       const colWaiting = kitchenOrders.filter(o => o.prep_status === 'WAITING');
       const colPreparing = kitchenOrders.filter(o => o.prep_status === 'PREPARING');
       const colReady = kitchenOrders.filter(o => o.prep_status === 'READY');
@@ -866,15 +1122,13 @@
         return 'border-l-zinc-300';
       }
 
-      // e-food style compact clickable order bar + 1-Click Advance + Live Timer
       function buildOrderRow(order) {
-        const displayName = order.customer_last_name || getOrderTypeLabel(order);
+        const displayName = escapeHtml(order.customer_last_name || getOrderTypeLabel(order));
         const timeStr = formatTime24(order.created_at);
         const isSelected = selectedOrderId === order.id;
         const isPaid = order.payment_status === 'PAID';
         const elapsedBadge = getElapsedBadge(order.created_at, order.prep_status);
 
-        // Γρήγορο κουμπί προώθησης (1-Click)
         let quickActionBtn = '';
         if (order.prep_status === 'WAITING') {
           quickActionBtn = `
@@ -914,7 +1168,7 @@
                 <span class="inline-flex items-center gap-1">${Icons.clock} ${timeStr}</span>
                 ${elapsedBadge}
                 <span class="text-zinc-300">·</span>
-                <span class="truncate">${getOrderTypeLabel(order)}</span>
+                <span class="truncate">${escapeHtml(getOrderTypeLabel(order))}</span>
               </div>
             </div>
 
@@ -929,10 +1183,9 @@
         `;
       }
 
-      // Στήλες Kanban με ανεξάρτητο scroll
       function buildColumn(title, orders, accentDotClass, muted = false) {
         return `
-          <div class="bg-white/60 backdrop-blur-[2px] rounded-2xl p-3.5 border border-zinc-200/80 shadow-sm h-[calc(100vh-280px)] min-h-[380px] flex flex-col ${muted ? 'opacity-85' : ''}">
+          <div class="bg-white/60 backdrop-blur-[2px] rounded-2xl p-3.5 border border-zinc-200/80 shadow-sm h-[calc(100vh-310px)] min-h-[380px] flex flex-col ${muted ? 'opacity-85' : ''}">
             <div class="flex items-center justify-between px-1.5 mb-3 shrink-0">
               <div class="flex items-center gap-2">
                 <span class="w-2 h-2 rounded-full ${accentDotClass}"></span>
@@ -950,7 +1203,27 @@
         `;
       }
 
+      const isPaused = restaurantData && restaurantData.is_accepting_orders === false;
+      const pausedBanner = isPaused ? `
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3 bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-xl text-xs font-semibold">
+          <span>Οι online παραγγελίες είναι σε ΠΑΥΣΗ — το site εμφανίζει ότι το κατάστημα είναι προσωρινά κλειστό.</span>
+          <button onclick="toggleStoreOpen()" class="px-3 py-1.5 rounded-lg bg-red-600 text-white hover:bg-red-700 transition-colors">Άνοιγμα Καταστήματος</button>
+        </div>
+      ` : '';
+
+      const subBar = `
+        <div class="mb-3 flex items-center justify-end">
+          <button onclick="openCancelledModal()" class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-white border border-zinc-200/80 shadow-sm text-xs font-semibold text-zinc-600 hover:text-red-600 hover:border-red-200 transition-colors">
+            ${Icons.ban}
+            <span>Ακυρωμένες Παραγγελίες</span>
+            <span class="px-1.5 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${cancelledOrders.length > 0 ? 'bg-red-50 text-red-700' : 'bg-zinc-100 text-zinc-500'}">${cancelledOrders.length}</span>
+          </button>
+        </div>
+      `;
+
       content.innerHTML = `
+        ${pausedBanner}
+        ${subBar}
         <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-5 items-start">
           ${buildColumn('Νέες', colWaiting, colWaiting.length > 0 ? 'bg-[#B08D57] animate-pulse' : 'bg-zinc-400')}
           ${buildColumn('Ετοιμάζονται', colPreparing, 'bg-amber-500')}
@@ -961,9 +1234,78 @@
     }
 
     // =========================================================================
-    // ORDER POP-UP MODAL (Μένει ανοιχτό όσο αλλάζεις στάδια, μπροστά & πίσω)
+    // CANCELLED ORDERS POP-UP MODAL
+    // =========================================================================
+    window.openCancelledModal = function() {
+      selectedOrderId = null;
+      analyticsModalOpen = false;
+      cancelledModalOpen = true;
+      renderCancelledModal();
+    };
+
+    window.closeCancelledModal = function() {
+      cancelledModalOpen = false;
+      const root = document.getElementById('modalRoot');
+      if (root) root.innerHTML = '';
+    };
+
+    function renderCancelledModal() {
+      const root = document.getElementById('modalRoot');
+      if (!root || !cancelledModalOpen) return;
+
+      const cancelledList = ordersData.filter(o =>
+        isOrderReadyForKitchen(o) && isWithinRetention(o.created_at) && o.prep_status === 'CANCELLED'
+      );
+
+      root.innerHTML = `
+        <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/55 backdrop-blur-[2px]" onclick="if(event.target === this) closeCancelledModal()">
+          <div class="bg-white w-full max-w-xl rounded-2xl shadow-2xl border border-zinc-200 overflow-hidden flex flex-col max-h-[85vh]">
+            <div class="px-6 py-4 border-b border-zinc-100 flex items-center justify-between gap-4">
+              <div>
+                <div class="text-[11px] font-bold uppercase tracking-[0.16em] text-red-600">Ιστορικό Ημέρας</div>
+                <h2 class="font-serif text-xl font-bold text-zinc-900">Ακυρωμένες Παραγγελίες (${cancelledList.length})</h2>
+              </div>
+              <button onclick="closeCancelledModal()" class="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 hover:bg-zinc-100 transition-colors">${Icons.x}</button>
+            </div>
+
+            <div class="p-5 overflow-y-auto space-y-3 flex-1 bg-[#FAF9F6]">
+              ${cancelledList.length > 0 ? cancelledList.map(o => {
+                const items = parseOrderItems(o.items);
+                const itemsPreview = items.map(i => `${i.quantity}x ${i.name}`).join(', ');
+                return `
+                  <div onclick="cancelledModalOpen = false; openOrderModal(${o.id})" class="cursor-pointer bg-white border border-zinc-200/80 border-l-[3px] border-l-red-500 rounded-xl p-4 hover:shadow-md transition-all">
+                    <div class="flex items-center justify-between gap-3">
+                      <div class="flex items-center gap-2 min-w-0">
+                        <span class="text-sm font-extrabold text-zinc-900">#${o.daily_order_number || o.id}</span>
+                        <span class="text-sm font-semibold text-zinc-700 truncate">${escapeHtml(o.customer_last_name || getOrderTypeLabel(o))}</span>
+                      </div>
+                      <span class="text-sm font-bold text-zinc-900 tabular-nums shrink-0">€${Number(o.total_amount).toFixed(2)}</span>
+                    </div>
+                    <div class="flex items-center gap-2 text-xs text-zinc-500 mt-1">
+                      <span class="inline-flex items-center gap-1">${Icons.clock} ${formatTime24(o.created_at)}</span>
+                      <span>·</span>
+                      <span>${escapeHtml(getOrderTypeLabel(o))}</span>
+                      <span>·</span>
+                      ${getPaymentPill(o, true)}
+                    </div>
+                    ${itemsPreview ? `<p class="text-xs text-zinc-500 mt-2 truncate">${escapeHtml(itemsPreview)}</p>` : ''}
+                  </div>
+                `;
+              }).join('') : `
+                <div class="py-12 text-center text-sm text-zinc-400">Δεν υπάρχουν ακυρωμένες παραγγελίες.</div>
+              `}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // ORDER POP-UP MODAL
     // =========================================================================
     window.openOrderModal = function(orderId) {
+      analyticsModalOpen = false;
+      cancelledModalOpen = false;
       selectedOrderId = orderId;
       renderOrderModal();
       if (activeTab === 'orders') renderOrdersTab();
@@ -980,14 +1322,14 @@
       if (!root) return;
 
       if (selectedOrderId === null) {
-        root.innerHTML = '';
+        if (!analyticsModalOpen && !cancelledModalOpen) root.innerHTML = '';
         return;
       }
 
       const order = ordersData.find(o => o.id === selectedOrderId);
       if (!order) {
         selectedOrderId = null;
-        root.innerHTML = '';
+        if (!analyticsModalOpen && !cancelledModalOpen) root.innerHTML = '';
         return;
       }
 
@@ -1002,20 +1344,20 @@
       const isCancelled = order.prep_status === 'CANCELLED';
       const isPaid = order.payment_status === 'PAID';
 
-      let itemsArray = typeof order.items === 'string' ? JSON.parse(order.items) : (order.items || []);
+      const itemsArray = parseOrderItems(order.items);
       const itemsHtml = itemsArray.map(i => {
         const lineTotal = (Number(i.price || 0) * Number(i.quantity || 1)).toFixed(2);
         return `
           <div class="py-3 border-b border-zinc-100 last:border-0 flex items-start justify-between gap-4">
             <div class="min-w-0">
               <div class="text-sm font-semibold text-zinc-900">
-                <span class="inline-block w-7 font-bold text-[#B08D57]">${i.quantity}x</span>${i.name}
+                <span class="inline-block w-7 font-bold text-[#B08D57]">${i.quantity}x</span>${escapeHtml(i.name)}
               </div>
               ${i.removedIngredients && i.removedIngredients.length > 0
-                ? `<div class="text-xs text-red-600 font-medium mt-1 pl-7">Χωρίς: ${i.removedIngredients.join(', ')}</div>`
+                ? `<div class="text-xs text-red-600 font-medium mt-1 pl-7">Χωρίς: ${escapeHtml(i.removedIngredients.join(', '))}</div>`
                 : ''}
               ${i.itemNote
-                ? `<div class="text-xs text-zinc-500 italic mt-1 pl-7">"${i.itemNote}"</div>`
+                ? `<div class="text-xs text-zinc-500 italic mt-1 pl-7">"${escapeHtml(i.itemNote)}"</div>`
                 : ''}
             </div>
             <span class="text-sm font-semibold text-zinc-700 tabular-nums shrink-0">€${lineTotal}</span>
@@ -1100,7 +1442,7 @@
             <div class="px-6 py-4 border-b border-zinc-100 flex items-center justify-between gap-4">
               <div class="flex items-center gap-3 flex-wrap">
                 <span class="text-xl font-extrabold text-zinc-900 tracking-tight">#${order.daily_order_number || order.id}</span>
-                <span class="text-xs font-semibold uppercase tracking-wider px-2.5 py-1 rounded-md bg-zinc-100 text-zinc-700">${getOrderTypeLabel(order)}</span>
+                <span class="text-xs font-semibold uppercase tracking-wider px-2.5 py-1 rounded-md bg-zinc-100 text-zinc-700">${escapeHtml(getOrderTypeLabel(order))}</span>
                 ${getPaymentPill(order, false)}
               </div>
               <button onclick="closeOrderModal()" class="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 hover:bg-zinc-100 transition-colors" aria-label="Κλείσιμο">
@@ -1115,33 +1457,31 @@
             <div class="px-6 py-5 overflow-y-auto space-y-5 flex-1">
               <div class="bg-[#F8F7F4] rounded-xl p-4 border border-zinc-200/70 space-y-2">
                 <div class="flex items-center justify-between">
-                  <span class="text-sm font-bold text-zinc-900">${order.customer_last_name || 'Πελάτης'}</span>
+                  <span class="text-sm font-bold text-zinc-900">${escapeHtml(order.customer_last_name || 'Πελάτης')}</span>
                   <span class="text-xs font-medium text-zinc-500 inline-flex items-center gap-1">${Icons.clock} ${formatTime24(order.created_at)}</span>
                 </div>
                 ${order.customer_phone ? `
                   <div class="text-xs text-zinc-600 flex items-center gap-2">
                     ${Icons.phone}
-                    <a href="tel:${order.customer_phone}" class="font-medium hover:text-zinc-900 underline decoration-zinc-300">${order.customer_phone}</a>
+                    <a href="tel:${escapeHtml(order.customer_phone)}" class="font-medium hover:text-zinc-900 underline decoration-zinc-300">${escapeHtml(order.customer_phone)}</a>
                   </div>
                 ` : ''}
                 ${order.customer_address ? `
                   <div class="text-xs text-zinc-600 flex items-start gap-2">
                     <span class="mt-0.5 shrink-0">${Icons.mapPin}</span>
-                    <span class="font-medium">${order.customer_address}${zoneLabel ? ` · ${zoneLabel}` : ''}</span>
+                    <span class="font-medium">${escapeHtml(order.customer_address)}${zoneLabel ? ` · ${escapeHtml(zoneLabel)}` : ''}</span>
                   </div>
                 ` : ''}
                 ${order.notes ? `
                   <div class="mt-2 pt-2 border-t border-zinc-200/80 text-xs text-zinc-700">
-                    <span class="font-semibold text-zinc-900">Σχόλια:</span> ${order.notes}
+                    <span class="font-semibold text-zinc-900">Σχόλια:</span> ${escapeHtml(order.notes)}
                   </div>
                 ` : ''}
               </div>
 
               <div>
                 <h4 class="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-1">Είδη Παραγγελίας</h4>
-                <div class="divide-y divide-zinc-100">
-                  ${itemsHtml}
-                </div>
+                <div class="divide-y divide-zinc-100">${itemsHtml}</div>
               </div>
 
               <div class="bg-zinc-50 rounded-xl p-4 border border-zinc-200/70 space-y-1.5">
@@ -1151,7 +1491,7 @@
                     <span class="font-semibold text-zinc-700 tabular-nums">€${(Number(order.total_amount) - Number(order.delivery_fee)).toFixed(2)}</span>
                   </div>
                   <div class="flex justify-between text-xs text-zinc-500 pb-2 border-b border-zinc-200/70">
-                    <span>Διανομή ${zoneLabel ? `(${zoneLabel})` : ''}</span>
+                    <span>Διανομή ${zoneLabel ? `(${escapeHtml(zoneLabel)})` : ''}</span>
                     <span class="font-semibold text-zinc-700 tabular-nums">€${Number(order.delivery_fee).toFixed(2)}</span>
                   </div>
                 ` : ''}
@@ -1184,23 +1524,24 @@
     }
 
     // =========================================================================
-    // ANALYTICS & REVENUE POP-UP (Σήμερα & Τελευταίες 7 Ημέρες)
+    // ANALYTICS & REVENUE POP-UP (Σήμερα, 7 Ημέρες & 30 Ημέρες)
     // =========================================================================
     window.openAnalyticsModal = async function() {
       selectedOrderId = null;
+      cancelledModalOpen = false;
       analyticsModalOpen = true;
       analyticsLoading = true;
       renderAnalyticsModal();
 
-      const sevenDaysAgo = new Date();
-      sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-      sevenDaysAgo.setHours(0, 0, 0, 0);
+      const thirtyDaysAgo = new Date();
+      thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+      thirtyDaysAgo.setHours(0, 0, 0, 0);
 
       const { data, error } = await db
         .from('orders')
         .select('*')
         .eq('restaurant_id', restaurantData.id)
-        .gte('created_at', sevenDaysAgo.toISOString())
+        .gte('created_at', thirtyDaysAgo.toISOString())
         .order('created_at', { ascending: false });
 
       if (!error && data) {
@@ -1224,21 +1565,36 @@
       renderAnalyticsModal();
     };
 
+    function getPeriodLabel(period) {
+      if (period === 'today') return `Σήμερα (${formatDateGR()})`;
+      if (period === 'week') return `Τελευταίες 7 Ημέρες (έως ${formatDateGR()})`;
+      return `Τελευταίες 30 Ημέρες (έως ${formatDateGR()})`;
+    }
+
     function computeAnalytics(period) {
       const startOfToday = new Date();
       startOfToday.setHours(0, 0, 0, 0);
 
-      const weekTotalRev = analyticsOrdersCache.reduce((s, o) => s + Number(o.total_amount || 0), 0);
-      const dailyAvg7d = weekTotalRev / 7;
+      const sevenDaysAgo = new Date();
+      sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+      sevenDaysAgo.setHours(0, 0, 0, 0);
 
       const filtered = period === 'today'
         ? analyticsOrdersCache.filter(o => new Date(o.created_at) >= startOfToday)
-        : analyticsOrdersCache;
+        : period === 'week'
+          ? analyticsOrdersCache.filter(o => new Date(o.created_at) >= sevenDaysAgo)
+          : analyticsOrdersCache;
 
       const totalRevenue = filtered.reduce((s, o) => s + Number(o.total_amount || 0), 0);
       const totalOrders = filtered.length;
       const avgOrderValue = totalOrders > 0 ? totalRevenue / totalOrders : 0;
       const totalDeliveryFees = filtered.reduce((s, o) => s + Number(o.delivery_fee || 0), 0);
+
+      const weekOrders = analyticsOrdersCache.filter(o => new Date(o.created_at) >= sevenDaysAgo);
+      const dailyAvgLabel = period === 'month' ? 'Μ.Ο. Ημέρας (30ημ.)' : 'Μ.Ο. Ημέρας (7ημ.)';
+      const dailyAvg = period === 'month'
+        ? (analyticsOrdersCache.reduce((s, o) => s + Number(o.total_amount || 0), 0) / 30)
+        : (weekOrders.reduce((s, o) => s + Number(o.total_amount || 0), 0) / 7);
 
       let cardRevenue = 0, cardCount = 0, cashRevenue = 0, cashCount = 0;
       const channels = { DELIVERY: 0, DINE_IN: 0, TAKEAWAY: 0 };
@@ -1257,8 +1613,7 @@
         const hr = new Date(o.created_at).getHours();
         hourCounts[hr] = (hourCounts[hr] || 0) + 1;
 
-        let items = [];
-        try { items = typeof o.items === 'string' ? JSON.parse(o.items) : (o.items || []); } catch (e) {}
+        const items = parseOrderItems(o.items);
         items.forEach(it => {
           const name = (it.name || 'Άγνωστο').trim();
           const qty = Number(it.quantity || 1);
@@ -1280,7 +1635,7 @@
       const cashPct = totalRevenue > 0 ? 100 - cardPct : 0;
 
       return {
-        totalRevenue, totalOrders, avgOrderValue, totalDeliveryFees, dailyAvg7d,
+        totalRevenue, totalOrders, avgOrderValue, totalDeliveryFees, dailyAvg, dailyAvgLabel,
         cardRevenue, cardCount, cashRevenue, cashCount, cardPct, cashPct,
         channels, topDishes, peakHours
       };
@@ -1304,12 +1659,12 @@
       const s = computeAnalytics(analyticsPeriod);
       const maxHourCount = s.peakHours.reduce((m, h) => Math.max(m, h.count), 1);
       const maxDishQty = s.topDishes.length > 0 ? s.topDishes[0].qty : 1;
+      const periodShort = analyticsPeriod === 'today' ? 'Σήμερα' : analyticsPeriod === 'week' ? '7 Ημέρες' : '30 Ημέρες';
 
       root.innerHTML = `
         <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/55 backdrop-blur-[2px]" onclick="if(event.target === this) closeAnalyticsModal()">
           <div class="bg-white w-full max-w-3xl rounded-2xl shadow-2xl border border-zinc-200 overflow-hidden flex flex-col max-h-[90vh]">
 
-            <!-- Header -->
             <div class="px-6 py-4 border-b border-zinc-100 flex flex-wrap items-center justify-between gap-4">
               <div>
                 <div class="text-[11px] font-bold uppercase tracking-[0.16em] text-[#B08D57]">Οικονομική Εικόνα</div>
@@ -1317,17 +1672,16 @@
               </div>
               <div class="flex items-center gap-3">
                 <div class="flex bg-zinc-100 p-1 rounded-xl border border-zinc-200/80">
-                  <button onclick="setAnalyticsPeriod('today')" class="px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-all ${analyticsPeriod === 'today' ? 'bg-zinc-900 text-white shadow-sm' : 'text-zinc-600 hover:text-zinc-900'}">Σήμερα</button>
-                  <button onclick="setAnalyticsPeriod('week')" class="px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-all ${analyticsPeriod === 'week' ? 'bg-zinc-900 text-white shadow-sm' : 'text-zinc-600 hover:text-zinc-900'}">7 Ημέρες</button>
+                  <button onclick="setAnalyticsPeriod('today')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${analyticsPeriod === 'today' ? 'bg-zinc-900 text-white shadow-sm' : 'text-zinc-600 hover:text-zinc-900'}">Σήμερα</button>
+                  <button onclick="setAnalyticsPeriod('week')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${analyticsPeriod === 'week' ? 'bg-zinc-900 text-white shadow-sm' : 'text-zinc-600 hover:text-zinc-900'}">7 Ημ.</button>
+                  <button onclick="setAnalyticsPeriod('month')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all ${analyticsPeriod === 'month' ? 'bg-zinc-900 text-white shadow-sm' : 'text-zinc-600 hover:text-zinc-900'}">30 Ημ.</button>
                 </div>
                 <button onclick="closeAnalyticsModal()" class="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 hover:bg-zinc-100 transition-colors">${Icons.x}</button>
               </div>
             </div>
 
-            <!-- Body -->
             <div class="p-6 overflow-y-auto space-y-6 flex-1 bg-[#FAF9F6]">
 
-              <!-- 4 Core Metrics -->
               <div class="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
                 <div class="bg-white p-4 rounded-xl border border-zinc-200/80 shadow-sm">
                   <div class="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Συνολικός Τζίρος</div>
@@ -1342,12 +1696,11 @@
                   <div class="text-xl font-extrabold text-[#B08D57] mt-1 tabular-nums">€${s.avgOrderValue.toFixed(2)}</div>
                 </div>
                 <div class="bg-white p-4 rounded-xl border border-zinc-200/80 shadow-sm">
-                  <div class="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Μ.Ο. Ημέρας (7ημ.)</div>
-                  <div class="text-xl font-extrabold text-zinc-900 mt-1 tabular-nums">€${s.dailyAvg7d.toFixed(2)}</div>
+                  <div class="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">${s.dailyAvgLabel}</div>
+                  <div class="text-xl font-extrabold text-zinc-900 mt-1 tabular-nums">€${s.dailyAvg.toFixed(2)}</div>
                 </div>
               </div>
 
-              <!-- Payment Breakdown & Peak Hours -->
               <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div class="bg-white p-5 rounded-2xl border border-zinc-200/80 shadow-sm">
                   <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-3">Κλείσιμο Ταμείου (Κάρτα vs Μετρητά)</h3>
@@ -1398,9 +1751,8 @@
                 </div>
               </div>
 
-              <!-- Top Dishes -->
               <div class="bg-white p-5 rounded-2xl border border-zinc-200/80 shadow-sm">
-                <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-3.5">Δημοφιλέστερα Πιάτα (${analyticsPeriod === 'today' ? 'Σήμερα' : '7 Ημέρες'})</h3>
+                <h3 class="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-3.5">Δημοφιλέστερα Πιάτα (${periodShort})</h3>
                 ${s.topDishes.length > 0 ? `
                   <div class="space-y-3">
                     ${s.topDishes.map((d, idx) => {
@@ -1408,7 +1760,7 @@
                       return `
                         <div>
                           <div class="flex items-center justify-between text-sm mb-1">
-                            <span class="font-semibold text-zinc-900"><span class="text-zinc-400 mr-2">${idx + 1}.</span>${d.name}</span>
+                            <span class="font-semibold text-zinc-900"><span class="text-zinc-400 mr-2">${idx + 1}.</span>${escapeHtml(d.name)}</span>
                             <span class="tabular-nums text-xs">
                               <strong class="text-zinc-900 text-sm">${d.qty} τεμ.</strong>
                               <span class="text-zinc-400 ml-2">€${d.revenue.toFixed(2)}</span>
@@ -1426,7 +1778,6 @@
 
             </div>
 
-            <!-- Footer -->
             <div class="px-6 py-4 bg-white border-t border-zinc-100 flex flex-wrap items-center justify-between gap-3">
               <div class="flex items-center gap-4">
                 <button onclick="printAnalyticsA4()" class="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-600 hover:text-zinc-900 transition-colors">
@@ -1517,10 +1868,9 @@
       }).from(wrappedHtml).save().then(() => showToast('Το PDF κατέβηκε επιτυχώς.'));
     }
 
-    // --- 1. ΕΞΑΓΩΓΕΣ ΑΝΑΛΥΤΙΚΩΝ ΤΖΙΡΟΥ ---
     function buildAnalyticsPrintHtml() {
       const s = computeAnalytics(analyticsPeriod);
-      const periodLabel = analyticsPeriod === 'today' ? `Σήμερα (${formatDateGR()})` : `Τελευταίες 7 Ημέρες (έως ${formatDateGR()})`;
+      const periodLabel = getPeriodLabel(analyticsPeriod);
       const shopName = restaurantData?.name || 'Κατάστημα';
 
       return `
@@ -1549,8 +1899,8 @@
             <div style="font-size:20px;font-weight:800;margin-top:4px;">€${s.avgOrderValue.toFixed(2)}</div>
           </div>
           <div style="border:1px solid #E4E4E7;border-radius:10px;padding:12px;">
-            <div style="font-size:10px;text-transform:uppercase;color:#71717A;font-weight:700;">Μ.Ο. Ημέρας (7ημ.)</div>
-            <div style="font-size:20px;font-weight:800;margin-top:4px;">€${s.dailyAvg7d.toFixed(2)}</div>
+            <div style="font-size:10px;text-transform:uppercase;color:#71717A;font-weight:700;">${s.dailyAvgLabel}</div>
+            <div style="font-size:20px;font-weight:800;margin-top:4px;">€${s.dailyAvg.toFixed(2)}</div>
           </div>
         </div>
 
@@ -1624,7 +1974,11 @@
 
       const s = computeAnalytics(analyticsPeriod);
       const shopName = restaurantData?.name || 'ΚΑΤΑΣΤΗΜΑ';
-      const periodLabel = analyticsPeriod === 'today' ? `ΣΗΜΕΡΑ (${formatDateGR()})` : `7 ΗΜΕΡΕΣ (ΕΩΣ ${formatDateGR()})`;
+      const periodLabel = analyticsPeriod === 'today'
+        ? `ΣΗΜΕΡΑ (${formatDateGR()})`
+        : analyticsPeriod === 'week'
+          ? `7 ΗΜΕΡΕΣ (ΕΩΣ ${formatDateGR()})`
+          : `30 ΗΜΕΡΕΣ (ΕΩΣ ${formatDateGR()})`;
       const nowTime = formatTime24(new Date());
 
       printDiv.innerHTML = `
@@ -1635,30 +1989,15 @@
         </div>
 
         <div style="font-size: 14px; font-weight: 700; line-height: 1.7; padding-bottom: 10px; border-bottom: 2px dashed #000; margin-bottom: 12px;">
-          <div style="display: flex; justify-content: space-between;">
-            <span>ΠΑΡΑΓΓΕΛΙΕΣ:</span>
-            <span>${s.totalOrders}</span>
-          </div>
-          <div style="display: flex; justify-content: space-between;">
-            <span>ΜΕΣΗ ΑΠΟΔΕΙΞΗ:</span>
-            <span>€${s.avgOrderValue.toFixed(2)}</span>
-          </div>
-          <div style="display: flex; justify-content: space-between;">
-            <span>ΕΞΟΔΑ ΔΙΑΝΟΜΗΣ:</span>
-            <span>€${s.totalDeliveryFees.toFixed(2)}</span>
-          </div>
+          <div style="display: flex; justify-content: space-between;"><span>ΠΑΡΑΓΓΕΛΙΕΣ:</span><span>${s.totalOrders}</span></div>
+          <div style="display: flex; justify-content: space-between;"><span>ΜΕΣΗ ΑΠΟΔΕΙΞΗ:</span><span>€${s.avgOrderValue.toFixed(2)}</span></div>
+          <div style="display: flex; justify-content: space-between;"><span>ΕΞΟΔΑ ΔΙΑΝΟΜΗΣ:</span><span>€${s.totalDeliveryFees.toFixed(2)}</span></div>
         </div>
 
         <div style="font-size: 14px; font-weight: 700; line-height: 1.7; padding-bottom: 10px; border-bottom: 2px dashed #000; margin-bottom: 12px;">
           <div style="font-size: 12px; font-weight: 900; margin-bottom: 4px;">ΑΝΑΛΥΣΗ ΠΛΗΡΩΜΩΝ</div>
-          <div style="display: flex; justify-content: space-between;">
-            <span>ΚΑΡΤΑ (${s.cardCount}):</span>
-            <span>€${s.cardRevenue.toFixed(2)} (${s.cardPct}%)</span>
-          </div>
-          <div style="display: flex; justify-content: space-between;">
-            <span>ΜΕΤΡΗΤΑ (${s.cashCount}):</span>
-            <span>€${s.cashRevenue.toFixed(2)} (${s.cashPct}%)</span>
-          </div>
+          <div style="display: flex; justify-content: space-between;"><span>ΚΑΡΤΑ (${s.cardCount}):</span><span>€${s.cardRevenue.toFixed(2)} (${s.cardPct}%)</span></div>
+          <div style="display: flex; justify-content: space-between;"><span>ΜΕΤΡΗΤΑ (${s.cashCount}):</span><span>€${s.cashRevenue.toFixed(2)} (${s.cashPct}%)</span></div>
         </div>
 
         <div style="font-size: 13px; font-weight: 700; line-height: 1.6; padding-bottom: 10px; border-bottom: 2px dashed #000; margin-bottom: 12px;">
@@ -1681,13 +2020,12 @@
 
     window.copyAnalyticsSummary = function() {
       const s = computeAnalytics(analyticsPeriod);
-      const pLabel = analyticsPeriod === 'today' ? `Σήμερα (${formatDateGR()})` : 'Τελευταίες 7 Ημέρες';
+      const pLabel = getPeriodLabel(analyticsPeriod);
       const top3 = s.topDishes.slice(0, 3).map((d, i) => `${i + 1}. ${d.name}: ${d.qty} τεμ. (€${d.revenue.toFixed(2)})`).join('\n');
       const txt = `${restaurantData?.name || ''} — Σύνοψη Τζίρου (${pLabel})\nΤζίρος: €${s.totalRevenue.toFixed(2)} (${s.totalOrders} παρ. | Μ.Ο. €${s.avgOrderValue.toFixed(2)})\nΚάρτα: €${s.cardRevenue.toFixed(2)} (${s.cardPct}%) | Μετρητά: €${s.cashRevenue.toFixed(2)} (${s.cashPct}%)` + (top3 ? `\n\nTop Πιάτα:\n${top3}` : '');
       navigator.clipboard.writeText(txt).then(() => showToast('Η σύνοψη αντιγράφηκε!'));
     };
 
-    // --- 2. ΕΞΑΓΩΓΕΣ ΛΙΣΤΩΝ ΠΡΟΪΟΝΤΩΝ & ΑΠΟΘΗΚΗΣ (PDF / A4 / OFFLINE MOBILE CHECKLIST HTML / COPY) ---
     function getFilteredItemsForExport(type) {
       if (type === 'products') {
         const map = {
@@ -1746,7 +2084,7 @@
       const storageKey = `scaneat_checklist_${Date.now()}`;
       const serialized = JSON.stringify(items.map((it, idx) => ({
         id: `item_${idx}`, name: it.name, meta: it.category || '', checked: false
-      })));
+      }))).replace(/</g, '\\u003c');
 
       const htmlDoc = `<!DOCTYPE html>
 <html lang="el">
@@ -1805,6 +2143,7 @@
   <script>
     const KEY=${JSON.stringify(storageKey)};
     let items=JSON.parse(localStorage.getItem(KEY)||'null')||${serialized};
+    function esc(s){return String(s||'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
     function save(){localStorage.setItem(KEY,JSON.stringify(items));}
     function toggle(id){items=items.map(i=>i.id===id?{...i,checked:!i.checked}:i);save();render();}
     function addExtra(){const inp=document.getElementById('extraInput');const v=inp.value.trim();if(!v)return;items.unshift({id:'x_'+Date.now(),name:v,meta:'Έξτρα σημείωση',checked:false});inp.value='';save();render();}
@@ -1815,7 +2154,7 @@
       document.getElementById('percentText').textContent=pct+'%';
       document.getElementById('progressFill').style.width=pct+'%';
       const sorted=[...items].sort((a,b)=>Number(a.checked)-Number(b.checked));
-      document.getElementById('list').innerHTML=sorted.map(i=>'<div class="item '+(i.checked?'done':'')+'" onclick="toggle(\\''+i.id+'\\')"><div class="check">'+(i.checked?'✓':'')+'</div><div><div class="name">'+i.name+'</div>'+(i.meta?'<div class="meta">'+i.meta+'</div>':'')+'</div></div>').join('');
+      document.getElementById('list').innerHTML=sorted.map(i=>'<div class="item '+(i.checked?'done':'')+'" onclick="toggle(\\''+esc(i.id)+'\\')"><div class="check">'+(i.checked?'✓':'')+'</div><div><div class="name">'+esc(i.name)+'</div>'+(i.meta?'<div class="meta">'+esc(i.meta)+'</div>':'')+'</div></div>').join('');
     }
     document.getElementById('extraInput').addEventListener('keydown',e=>{if(e.key==='Enter')addExtra();});
     render();
@@ -1844,6 +2183,8 @@
     };
 
     window.updateOrder = async function(id, newStatus) {
+      if (!restaurantData) return;
+      const prevOrders = [...ordersData];
       const current = ordersData.find(o => o.id === id);
       if (!current || current.prep_status === 'COMPLETED') return;
 
@@ -1855,10 +2196,26 @@
       }
       renderOrdersTab();
       renderOrderModal();
-      await db.from("orders").update({ prep_status: newStatus }).eq("id", id);
+
+      const { error } = await db
+        .from("orders")
+        .update({ prep_status: newStatus })
+        .eq("id", id)
+        .eq("restaurant_id", restaurantData.id);
+
+      if (error) {
+        ordersData = prevOrders;
+        if (newStatus === 'CANCELLED') selectedOrderId = id;
+        renderOrdersTab();
+        renderOrderModal();
+        showToast('Αποτυχία ενημέρωσης παραγγελίας στη βάση.');
+        console.error('updateOrder error:', error);
+      }
     };
 
     window.completeAndPayOrder = async function(id, isPaid) {
+      if (!restaurantData) return;
+      const prevOrders = [...ordersData];
       const current = ordersData.find(o => o.id === id);
       if (!current || current.prep_status === 'COMPLETED') return;
 
@@ -1869,12 +2226,38 @@
         ordersData = ordersData.map(o => o.id === id ? { ...o, prep_status: 'COMPLETED', payment_status: 'PAID' } : o);
         renderOrdersTab();
         renderOrderModal();
-        await db.from("orders").update({ prep_status: 'COMPLETED', payment_status: 'PAID' }).eq("id", id);
+
+        const { error } = await db
+          .from("orders")
+          .update({ prep_status: 'COMPLETED', payment_status: 'PAID' })
+          .eq("id", id)
+          .eq("restaurant_id", restaurantData.id);
+
+        if (error) {
+          ordersData = prevOrders;
+          renderOrdersTab();
+          renderOrderModal();
+          showToast('Σφάλμα ολοκλήρωσης & εξόφλησης.');
+          console.error('completeAndPayOrder error:', error);
+        }
       } else {
         ordersData = ordersData.map(o => o.id === id ? { ...o, prep_status: 'COMPLETED' } : o);
         renderOrdersTab();
         renderOrderModal();
-        await db.from("orders").update({ prep_status: 'COMPLETED' }).eq("id", id);
+
+        const { error } = await db
+          .from("orders")
+          .update({ prep_status: 'COMPLETED' })
+          .eq("id", id)
+          .eq("restaurant_id", restaurantData.id);
+
+        if (error) {
+          ordersData = prevOrders;
+          renderOrdersTab();
+          renderOrderModal();
+          showToast('Σφάλμα ολοκλήρωσης παραγγελίας.');
+          console.error('completeAndPayOrder error:', error);
+        }
       }
     };
 
@@ -1928,14 +2311,14 @@
           <div class="bg-white border border-zinc-200/80 border-l-[3px] ${leftBorder} rounded-2xl shadow-sm hover:shadow-md transition-all p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div>
               <div class="flex items-center gap-3 mb-1.5">
-                <h3 class="font-bold text-base text-zinc-900">${res.name}</h3>
+                <h3 class="font-bold text-base text-zinc-900">${escapeHtml(res.name)}</h3>
                 ${statusBadge}
               </div>
               <div class="text-zinc-500 text-xs flex flex-wrap gap-x-4 gap-y-1">
-                <span><strong class="text-zinc-700">Email:</strong> ${res.email || '-'}</span>
-                <span><strong class="text-zinc-700">Ημ/νία:</strong> ${res.date}</span>
-                <span><strong class="text-zinc-700">Ώρα:</strong> ${res.time}</span>
-                <span><strong class="text-zinc-700">Άτομα:</strong> ${res.guests}</span>
+                <span><strong class="text-zinc-700">Email:</strong> ${escapeHtml(res.email || '-')}</span>
+                <span><strong class="text-zinc-700">Ημ/νία:</strong> ${escapeHtml(res.date)}</span>
+                <span><strong class="text-zinc-700">Ώρα:</strong> ${escapeHtml(res.time)}</span>
+                <span><strong class="text-zinc-700">Άτομα:</strong> ${escapeHtml(res.guests)}</span>
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-2">
@@ -1953,38 +2336,61 @@
     }
 
     window.updateReservation = async function(id, newStatus) {
+      if (!restaurantData) return;
+      const prevReservations = [...reservationsData];
       const reservation = reservationsData.find(r => r.id === id);
+      if (!reservation) return;
 
-      const { data: restaurant } = await db
-        .from("restaurants")
-        .select("email_template_id")
-        .eq("id", reservation.restaurant_id)
-        .single();
+      // 1. Πρώτα ενημέρωση στη βάση (με έλεγχο restaurant_id)
+      reservationsData = reservationsData.map(r => r.id === id ? { ...r, status: newStatus } : r);
+      renderReservationsTab();
 
-      let statusMsg = "";
-      let statusColor = "";
+      const { error } = await db
+        .from("reservations")
+        .update({ status: newStatus })
+        .eq("id", id)
+        .eq("restaurant_id", restaurantData.id);
 
-      if (newStatus === "CONFIRMED") {
-        statusMsg = "Τα καλά νέα μόλις έφτασαν! Η κράτησή σου ΕΠΙΒΕΒΑΙΩΘΗΚΕ. Σε περιμένουμε!";
-        statusColor = "#10b981";
-      } else if (newStatus === "CANCELLED") {
-        statusMsg = "Λυπούμαστε, αλλά η κράτησή σου ΑΚΥΡΩΘΗΚΕ. Αν πιστεύεις πως έχει γίνει λάθος ή επιθυμείς άλλη ώρα, επικοινώνησε μαζί μας.";
-        statusColor = "#ef4444";
-      } else if (newStatus === "PENDING") {
-        statusMsg = "Η κράτησή σου τέθηκε ξανά σε ΑΝΑΜΟΝΗ. Θα εξετάσουμε τη διαθεσιμότητά μας και θα σε ειδοποιήσουμε άμεσα.";
-        statusColor = "#f59e0b";
+      if (error) {
+        reservationsData = prevReservations;
+        renderReservationsTab();
+        showToast("Αποτυχία ενημέρωσης κράτησης στη βάση.");
+        console.error("updateReservation DB error:", error);
+        return;
       }
 
+      // 2. Μόνο αν πετύχει η βάση, στέλνουμε email με το JWT του συνδεδεμένου χρήστη
       if (reservation.email && reservation.email.trim() !== "") {
+        let statusMsg = "";
+        let statusColor = "";
+
+        if (newStatus === "CONFIRMED") {
+          statusMsg = "Τα καλά νέα μόλις έφτασαν! Η κράτησή σου ΕΠΙΒΕΒΑΙΩΘΗΚΕ. Σε περιμένουμε!";
+          statusColor = "#10b981";
+        } else if (newStatus === "CANCELLED") {
+          statusMsg = "Λυπούμαστε, αλλά η κράτησή σου ΑΚΥΡΩΘΗΚΕ. Αν πιστεύεις πως έχει γίνει λάθος ή επιθυμείς άλλη ώρα, επικοινώνησε μαζί μας.";
+          statusColor = "#ef4444";
+        } else if (newStatus === "PENDING") {
+          statusMsg = "Η κράτησή σου τέθηκε ξανά σε ΑΝΑΜΟΝΗ. Θα εξετάσουμε τη διαθεσιμότητά μας και θα σε ειδοποιήσουμε άμεσα.";
+          statusColor = "#f59e0b";
+        }
+
         try {
-          const response = await fetch('https://yolfsfforkibqvagahoq.supabase.co/functions/v1/send-email', {
+          const { data: { session } } = await db.auth.getSession();
+          const token = session?.access_token;
+          if (!token) {
+            showToast("Η συνεδρία έληξε — συνδεθείτε ξανά για αποστολή email.");
+            return;
+          }
+
+          const response = await fetch(`${SUPABASE_URL}/functions/v1/send-email`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'Authorization': `Bearer ${SUPABASE_ANON_KEY}`
+              'Authorization': `Bearer ${token}`
             },
             body: JSON.stringify({
-              template_id: restaurant.email_template_id,
+              template_id: restaurantData.email_template_id,
               template_params: {
                 name: reservation.name,
                 email: reservation.email,
@@ -1998,27 +2404,38 @@
           });
 
           if (response.ok) {
-            alert("Το email ενημέρωσης στάλθηκε στον πελάτη.");
+            showToast("Το email ενημέρωσης στάλθηκε στον πελάτη.");
           } else {
-            const errData = await response.json();
+            const errData = await response.json().catch(() => ({}));
             console.error("Σφάλμα από Edge Function:", errData);
-            alert("Σφάλμα αποστολής Email.");
+            showToast("Η κράτηση ενημερώθηκε, αλλά απέτυχε το email.");
           }
-        } catch (error) {
-          console.error("Σφάλμα δικτύου:", error);
+        } catch (err) {
+          console.error("Σφάλμα δικτύου:", err);
+          showToast("Σφάλμα δικτύου κατά την αποστολή email.");
         }
       }
-
-      reservationsData = reservationsData.map(r => r.id === id ? { ...r, status: newStatus } : r);
-      renderReservationsTab();
-      await db.from("reservations").update({ status: newStatus }).eq("id", id);
     };
 
     window.deleteReservation = async function(id) {
+      if (!restaurantData) return;
       if (confirm("Είστε σίγουρος ότι θέλετε να διαγράψετε οριστικά αυτή την κράτηση;")) {
+        const prevReservations = [...reservationsData];
         reservationsData = reservationsData.filter(r => r.id !== id);
         renderReservationsTab();
-        await db.from("reservations").delete().eq("id", id);
+
+        const { error } = await db
+          .from("reservations")
+          .delete()
+          .eq("id", id)
+          .eq("restaurant_id", restaurantData.id);
+
+        if (error) {
+          reservationsData = prevReservations;
+          renderReservationsTab();
+          showToast("Αποτυχία διαγραφής κράτησης.");
+          console.error("deleteReservation error:", error);
+        }
       }
     };
 
@@ -2066,12 +2483,10 @@
 
       const normalizedSearchTerm = normalizeText(searchTerm).trim();
       const filteredProducts = productsData.filter(product => {
-        // Φίλτρο από KPI
         if (productStatusFilter === 'AVAILABLE' && product.status !== 'AVAILABLE') return false;
         if (productStatusFilter === 'UNAVAILABLE_TODAY' && product.status !== 'UNAVAILABLE_TODAY') return false;
         if (productStatusFilter === 'UNAVAILABLE_OR_HIDDEN' && product.status !== 'UNAVAILABLE' && product.status !== 'HIDDEN') return false;
 
-        // Φίλτρο αναζήτησης
         if (!normalizedSearchTerm) return true;
         const normName = normalizeText(product.name);
         const normCat = normalizeText(product.category);
@@ -2087,14 +2502,22 @@
         return false;
       });
 
-      const customCategoryOrder = ['Ορεκτικά', 'Σαλάτες', 'Ζυμαρικά', 'Gnocchi', 'Πίτσες', 'Αναψυκτικά'];
+      // Δυναμική ταξινόμηση βάσει restaurants.category_order (100% συγχρονισμένη με το live site)
+      const dbCatOrder = Array.isArray(restaurantData?.category_order)
+        ? restaurantData.category_order.map(normalizeCat)
+        : [];
+
       filteredProducts.sort((a, b) => {
-        let catA = customCategoryOrder.indexOf(a.category);
-        let catB = customCategoryOrder.indexOf(b.category);
-        if (catA === -1) catA = 99;
-        if (catB === -1) catB = 99;
-        if (catA !== catB) return catA - catB;
-        if (a.sort_order !== b.sort_order) return (a.sort_order || 999) - (b.sort_order || 999);
+        if (dbCatOrder.length > 0) {
+          const idxA = dbCatOrder.indexOf(normalizeCat(a.category));
+          const idxB = dbCatOrder.indexOf(normalizeCat(b.category));
+          const rankA = idxA === -1 ? 999 : idxA;
+          const rankB = idxB === -1 ? 999 : idxB;
+          if (rankA !== rankB) return rankA - rankB;
+        }
+        if ((a.sort_order ?? 999) !== (b.sort_order ?? 999)) {
+          return (a.sort_order ?? 999) - (b.sort_order ?? 999);
+        }
         return a.id - b.id;
       });
 
@@ -2143,10 +2566,10 @@
 
         let missingHtml = '';
         if (missingToday.length > 0) {
-          missingHtml += `<span class="text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-md mt-1.5 inline-block mr-2">Προσωρινά χωρίς: ${missingToday.join(', ')}</span>`;
+          missingHtml += `<span class="text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-md mt-1.5 inline-block mr-2">Προσωρινά χωρίς: ${escapeHtml(missingToday.join(', '))}</span>`;
         }
         if (missingPerm.length > 0) {
-          missingHtml += `<span class="text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200/80 px-2 py-0.5 rounded-md mt-1.5 inline-block">Μη διαθέσιμο υλικό: ${missingPerm.join(', ')}</span>`;
+          missingHtml += `<span class="text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200/80 px-2 py-0.5 rounded-md mt-1.5 inline-block">Μη διαθέσιμο υλικό: ${escapeHtml(missingPerm.join(', '))}</span>`;
         }
 
         let statusBadge = '';
@@ -2176,10 +2599,10 @@
           <div style="border-left: 4px solid ${leftHex};" class="px-5 py-4 border-b border-zinc-100 last:border-b-0 flex flex-col xl:flex-row xl:items-center justify-between gap-3 hover:bg-zinc-50/70 transition-colors">
             <div>
               <div class="flex items-center gap-2.5 flex-wrap">
-                <h3 class="text-sm font-bold ${nameClass}">${product.name}</h3>
+                <h3 class="text-sm font-bold ${nameClass}">${escapeHtml(product.name)}</h3>
                 ${statusBadge}
               </div>
-              <div class="text-xs text-zinc-500 mt-0.5">${product.category || 'Χωρίς Κατηγορία'}</div>
+              <div class="text-xs text-zinc-500 mt-0.5">${escapeHtml(product.category || 'Χωρίς Κατηγορία')}</div>
               ${missingHtml}
             </div>
             <div class="flex bg-zinc-100 p-1 rounded-xl border border-zinc-200/70 self-start flex-wrap gap-0.5">
@@ -2196,9 +2619,23 @@
     }
 
     window.changeStatus = async function(id, newStatus) {
+      if (!restaurantData) return;
+      const prevProducts = [...productsData];
       productsData = productsData.map(p => p.id === id ? { ...p, status: newStatus } : p);
       renderProducts();
-      await db.from("menu_items").update({ status: newStatus }).eq("id", id);
+
+      const { error } = await db
+        .from("menu_items")
+        .update({ status: newStatus })
+        .eq("id", id)
+        .eq("restaurant_id", restaurantData.id);
+
+      if (error) {
+        productsData = prevProducts;
+        renderProducts();
+        showToast('Αποτυχία ενημέρωσης προϊόντος.');
+        console.error('changeStatus error:', error);
+      }
     };
 
     // =========================================================================
@@ -2294,7 +2731,7 @@
         html += `
           <div style="border-left: 4px solid ${leftHex};" class="px-5 py-4 border-b border-zinc-100 last:border-b-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-zinc-50/70 transition-colors">
             <div class="flex items-center gap-2.5">
-              <h3 class="text-sm font-bold ${nameClass}">${ing.name}</h3>
+              <h3 class="text-sm font-bold ${nameClass}">${escapeHtml(ing.name)}</h3>
               ${statusBadge}
             </div>
             <div class="flex bg-zinc-100 p-1 rounded-xl border border-zinc-200/70 self-start gap-0.5">
@@ -2310,10 +2747,25 @@
     }
 
     window.changeIngredientStatus = async function(id, newStatus) {
+      if (!restaurantData) return;
+      const prevIngredients = [...ingredientsData];
       ingredientsData = ingredientsData.map(i => i.id === id ? { ...i, status: newStatus } : i);
       renderIngredientsTab();
       if (activeTab === 'products') renderProducts();
-      await db.from("ingredients").update({ status: newStatus }).eq("id", id);
+
+      const { error } = await db
+        .from("ingredients")
+        .update({ status: newStatus })
+        .eq("id", id)
+        .eq("restaurant_id", restaurantData.id);
+
+      if (error) {
+        ingredientsData = prevIngredients;
+        renderIngredientsTab();
+        if (activeTab === 'products') renderProducts();
+        showToast('Αποτυχία ενημέρωσης υλικού.');
+        console.error('changeIngredientStatus error:', error);
+      }
     };
 
     init();

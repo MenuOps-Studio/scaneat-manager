@@ -125,31 +125,60 @@
     #printArea, #printAreaA4 { display: none; }
 
     @media print {
-      body { background: #fff !important; }
+      @page {
+        margin: 0;
+        size: auto;
+      }
+
+      html, body {
+        margin: 0 !important;
+        padding: 0 !important;
+        height: auto !important;
+        min-height: 0 !important;
+        background: #fff !important;
+        overflow: visible !important;
+      }
 
       /* 80mm Θερμικός Εκτυπωτής (Παραγγελίες & Ταμείο Z) */
-      body:not(.print-a4) * { visibility: hidden; }
+      body:not(.print-a4) #app,
+      body:not(.print-a4) #modalRoot,
+      body:not(.print-a4) #printAreaA4,
+      body:not(.print-a4) #adminToast {
+        display: none !important;
+      }
+
       body:not(.print-a4) #printArea {
         display: block !important;
-        visibility: visible !important;
-        position: absolute; left: 0; top: 0; width: 80mm;
-        padding: 12px 10px; margin: 0;
+        position: static !important;
+        width: 72mm !important;
+        max-width: 100% !important;
+        box-sizing: border-box !important;
+        padding: 4mm 2mm !important;
+        margin: 0 !important;
         font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
-        color: #000; background: #fff;
+        color: #000 !important;
+        background: #fff !important;
       }
-      body:not(.print-a4) #printArea * { visibility: visible !important; }
 
       /* A4 Sheet (Τζίρος & Λίστες Προμηθειών) */
-      body.print-a4 * { visibility: hidden; }
+      body.print-a4 #app,
+      body.print-a4 #modalRoot,
+      body.print-a4 #printArea,
+      body.print-a4 #adminToast {
+        display: none !important;
+      }
+
       body.print-a4 #printAreaA4 {
         display: block !important;
-        visibility: visible !important;
-        position: absolute; left: 0; top: 0; width: 100%;
-        padding: 24px 32px; margin: 0;
+        position: static !important;
+        width: 100% !important;
+        padding: 16mm 14mm !important;
+        margin: 0 !important;
+        box-sizing: border-box !important;
         font-family: 'Inter', Arial, sans-serif;
-        color: #18181B; background: #fff;
+        color: #18181B !important;
+        background: #fff !important;
       }
-      body.print-a4 #printAreaA4 * { visibility: visible !important; }
     }
   </style>
 </head>
@@ -206,16 +235,33 @@
       return [];
     }
 
-    function getOrdersQueryCutoffIso(retentionHours) {
-      const startOfToday = new Date();
-      startOfToday.setHours(0, 0, 0, 0);
-      const retentionCutoff = new Date(Date.now() - (retentionHours || 12) * 60 * 60 * 1000);
-      return (retentionCutoff < startOfToday ? retentionCutoff : startOfToday).toISOString();
+    function getLastResetBoundary(resetTimeStr = '06:00:00', now = new Date()) {
+      const parts = String(resetTimeStr || '06:00:00').split(':').map(Number);
+      const hours = Number.isFinite(parts[0]) ? parts[0] : 6;
+      const minutes = Number.isFinite(parts[1]) ? parts[1] : 0;
+      const seconds = Number.isFinite(parts[2]) ? parts[2] : 0;
+
+      const boundary = new Date(now);
+      boundary.setHours(hours, minutes, seconds, 0);
+
+      // Αν δεν έχει φτάσει ακόμη η σημερινή ώρα reset, το όριο είναι η χθεσινή
+      if (now < boundary) {
+        boundary.setDate(boundary.getDate() - 1);
+      }
+      return boundary;
     }
 
-    function isWithinRetention(createdAt) {
-      const retentionHours = restaurantData?.orders_retention_hours || 12;
-      return ((Date.now() - new Date(createdAt).getTime()) / (1000 * 60 * 60)) <= retentionHours;
+    function getOrdersResetCutoffIso() {
+      const resetTime = restaurantData?.orders_reset_time || restaurantData?.reset_time || '06:00:00';
+      const resetBoundary = getLastResetBoundary(resetTime);
+      const startOfToday = new Date();
+      startOfToday.setHours(0, 0, 0, 0);
+      return (resetBoundary < startOfToday ? resetBoundary : startOfToday).toISOString();
+    }
+
+    function isAfterLastReset(createdAt) {
+      const resetTime = restaurantData?.orders_reset_time || restaurantData?.reset_time || '06:00:00';
+      return new Date(createdAt) >= getLastResetBoundary(resetTime);
     }
 
     function isToday(createdAt) {
@@ -259,8 +305,7 @@
       isSyncingOrders = true;
 
       try {
-        const retentionHours = restaurantData.orders_retention_hours || 12;
-        const sinceIso = getOrdersQueryCutoffIso(retentionHours);
+        const sinceIso = getOrdersResetCutoffIso();
 
         const { data: ordData, error } = await db
           .from('orders')
@@ -548,9 +593,105 @@
           PAUSED: 'Οι online παραγγελίες τέθηκαν σε ΠΡΟΣΩΡΙΝΗ ΠΑΥΣΗ.',
           CLOSED: 'Το κατάστημα εμφανίζεται πλέον ως ΚΛΕΙΣΤΟ.',
         };
+        recordManualStoreOverride(nextStatus);
         showToast(msgs[nextStatus]);
       }
     };
+
+    // === ΕΞΥΠΝΟ ΩΡΑΡΙΟ ΚΑΤΑΣΤΗΜΑΤΟΣ ===
+    let storeScheduleTimer = null;
+
+    function parseTimeToMinutes(hhmm) {
+      const [h, m] = String(hhmm || '').split(':').map(Number);
+      if (Number.isNaN(h) || Number.isNaN(m)) return null;
+      return h * 60 + m;
+    }
+
+    function isWithinStoreSchedule(now = new Date()) {
+      const rawHours = restaurantData?.opening_hours;
+      if (!rawHours || !String(rawHours).trim()) return true; // Αν δεν έχει οριστεί ωράριο, δεν κλείνει αυτόματα
+
+      const slots = String(rawHours).split(',').map(s => s.trim()).filter(Boolean);
+      const nowMins = now.getHours() * 60 + now.getMinutes();
+
+      return slots.some(slot => {
+        const [startStr, endStr] = slot.split('-').map(s => s.trim());
+        const start = parseTimeToMinutes(startStr);
+        const end = parseTimeToMinutes(endStr);
+        if (start === null || end === null) return false;
+        if (end >= start) return nowMins >= start && nowMins < end;
+        return nowMins >= start || nowMins < end;
+      });
+    }
+
+    function getScheduleMetaKey() {
+      return `scaneat_schedule_meta_${restaurantData?.id || 'default'}`;
+    }
+
+    function readScheduleMeta() {
+      try {
+        return JSON.parse(localStorage.getItem(getScheduleMetaKey()) || '{}');
+      } catch {
+        return {};
+      }
+    }
+
+    function writeScheduleMeta(meta) {
+      localStorage.setItem(getScheduleMetaKey(), JSON.stringify(meta));
+    }
+
+    function recordManualStoreOverride(nextStatus) {
+      const meta = readScheduleMeta();
+      writeScheduleMeta({
+        ...meta,
+        manualOverride: nextStatus === 'OPEN',
+        lastScheduleState: isWithinStoreSchedule() ? 'OPEN' : 'CLOSED',
+      });
+    }
+
+    async function evaluateSmartStoreSchedule() {
+      if (!currentUser || !restaurantData || !restaurantData.opening_hours) return;
+
+      const currentScheduleState = isWithinStoreSchedule() ? 'OPEN' : 'CLOSED';
+      const meta = readScheduleMeta();
+      const prevScheduleState = meta.lastScheduleState ?? currentScheduleState;
+
+      const nextMeta = { ...meta, lastScheduleState: currentScheduleState };
+
+      // Όταν ξαναμπεί κανονικά σε ανοιχτό ωράριο, καθαρίζει παλιό manualOverride
+      if (prevScheduleState === 'CLOSED' && currentScheduleState === 'OPEN') {
+        nextMeta.manualOverride = false;
+      }
+
+      // Αυτόματο κλείσιμο ΜΟΝΟ τη στιγμή που λήγει το ωράριο (OPEN -> CLOSED) και χωρίς override
+      if (
+        prevScheduleState === 'OPEN' &&
+        currentScheduleState === 'CLOSED' &&
+        !meta.manualOverride &&
+        getStoreStatus() === 'OPEN'
+      ) {
+        writeScheduleMeta(nextMeta);
+        restaurantData = { ...restaurantData, store_status: 'CLOSED', is_accepting_orders: false };
+        updateStoreStatusButton();
+        if (activeTab === 'orders') renderOrdersTab();
+
+        await db
+          .from('restaurants')
+          .update({ store_status: 'CLOSED', is_accepting_orders: false })
+          .eq('id', restaurantData.id);
+
+        showToast('Τέλος ωραρίου — το κατάστημα έκλεισε αυτόματα.');
+        return;
+      }
+
+      writeScheduleMeta(nextMeta);
+    }
+
+    function startStoreScheduleLoop() {
+      if (storeScheduleTimer) clearInterval(storeScheduleTimer);
+      evaluateSmartStoreSchedule();
+      storeScheduleTimer = setInterval(evaluateSmartStoreSchedule, 2000);
+    }
 
     function updateLiveIndicator() {
       const el = document.getElementById('liveStatusBadge');
@@ -582,21 +723,60 @@
     function playNotificationSound(forceTest = false) {
       if (soundMuted && !forceTest) return;
       try {
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
-        function playBeep(freq, time) {
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.type = 'sine';
-          osc.frequency.value = freq;
-          gain.gain.setValueAtTime(0.8, ctx.currentTime + time);
-          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + time + 0.3);
-          osc.start(ctx.currentTime + time);
-          osc.stop(ctx.currentTime + time + 0.3);
-        }
-        playBeep(880, 0);
-        playBeep(1100, 0.2);
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new AudioCtx();
+        if (ctx.state === 'suspended') ctx.resume();
+
+        // Compressor για να μην παραμορφώνει σε υψηλή ένταση
+        const compressor = ctx.createDynamicsCompressor();
+        compressor.threshold.value = -12;
+        compressor.knee.value = 18;
+        compressor.ratio.value = 8;
+        compressor.attack.value = 0.003;
+        compressor.release.value = 0.15;
+
+        const masterGain = ctx.createGain();
+        masterGain.gain.value = 2.2; // Ενίσχυση έντασης (clamp-άρεται από τον compressor)
+
+        compressor.connect(masterGain);
+        masterGain.connect(ctx.destination);
+
+        const notes = [
+          { freq: 880,  start: 0.00, dur: 0.22 },
+          { freq: 1174, start: 0.18, dur: 0.22 },
+          { freq: 1568, start: 0.36, dur: 0.35 },
+          { freq: 1174, start: 0.72, dur: 0.22 },
+          { freq: 1568, start: 0.90, dur: 0.42 },
+        ];
+
+        notes.forEach(({ freq, start, dur }) => {
+          const osc1 = ctx.createOscillator();
+          const osc2 = ctx.createOscillator();
+          const env = ctx.createGain();
+
+          osc1.type = 'triangle';
+          osc2.type = 'sawtooth';
+          osc1.frequency.value = freq;
+          osc2.frequency.value = freq * 2; // Αρμονική για να ακούγεται σε θόρυβο
+
+          const subGain = ctx.createGain();
+          subGain.gain.value = 0.22;
+
+          const t0 = ctx.currentTime + start;
+          env.gain.setValueAtTime(0.0001, t0);
+          env.gain.exponentialRampToValueAtTime(0.95, t0 + 0.02);
+          env.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+
+          osc1.connect(env);
+          osc2.connect(subGain);
+          subGain.connect(env);
+          env.connect(compressor);
+
+          osc1.start(t0);
+          osc2.start(t0);
+          osc1.stop(t0 + dur + 0.03);
+          osc2.stop(t0 + dur + 0.03);
+        });
       } catch (e) {
         console.warn("Audio blocked until user interaction");
       }
@@ -732,6 +912,7 @@
           if (restaurantData && Number(payload.new.id) === Number(restaurantData.id)) {
             restaurantData = payload.new;
             updateStoreStatusButton();
+            evaluateSmartStoreSchedule();
             if (activeTab === 'products') renderProducts();
             if (activeTab === 'orders') renderOrdersTab();
           }
@@ -820,6 +1001,10 @@
           if (ordersSyncTimer) {
             clearInterval(ordersSyncTimer);
             ordersSyncTimer = null;
+          }
+          if (storeScheduleTimer) {
+            clearInterval(storeScheduleTimer);
+            storeScheduleTimer = null;
           }
           if (realtimeChannel) {
             db.removeChannel(realtimeChannel);
@@ -973,8 +1158,7 @@
       `;
       updateStoreStatusButton();
 
-      const retentionHours = restData.orders_retention_hours || 12;
-      const sinceIso = getOrdersQueryCutoffIso(retentionHours);
+      const sinceIso = getOrdersResetCutoffIso();
 
       const [{ data: menuData }, { data: ingData }, { data: rData }, { data: ordData }] = await Promise.all([
         db.from("menu_items").select("*").eq("restaurant_id", restData.id).order("sort_order", { ascending: true }).order("id", { ascending: true }),
@@ -990,6 +1174,7 @@
       markExistingOrdersAsNotified(ordersData);
 
       startOrdersSyncLoop();
+      startStoreScheduleLoop();
       document.getElementById('topBar').classList.remove('hidden');
 
       const resTab = document.getElementById('tab-reservations');
@@ -1060,8 +1245,13 @@
 
     function renderOrdersTab() {
       const content = document.getElementById('dashboardContent');
-      const retentionKitchenOrders = ordersData.filter(o => isOrderReadyForKitchen(o) && isWithinRetention(o.created_at));
-      const cancelledOrders = retentionKitchenOrders.filter(o => o.prep_status === 'CANCELLED');
+      const retentionKitchenOrders = ordersData.filter(o => {
+        if (!isOrderReadyForKitchen(o)) return false;
+        if (o.prep_status === 'COMPLETED' || o.prep_status === 'CANCELLED') {
+          return isAfterLastReset(o.created_at);
+        }
+        return true; // Οι ενεργές παραγγελίες μένουν πάντα ορατές
+      });      const cancelledOrders = retentionKitchenOrders.filter(o => o.prep_status === 'CANCELLED');
 
       const todayValidOrders = ordersData.filter(o => isOrderReadyForKitchen(o) && isToday(o.created_at) && o.prep_status !== 'CANCELLED');
       const activeCount = retentionKitchenOrders.filter(o => o.prep_status !== 'COMPLETED' && o.prep_status !== 'CANCELLED').length;
@@ -1214,7 +1404,7 @@
       if (!root || !cancelledModalOpen) return;
 
       const cancelledList = ordersData.filter(o =>
-        isOrderReadyForKitchen(o) && isWithinRetention(o.created_at) && o.prep_status === 'CANCELLED'
+        isOrderReadyForKitchen(o) && isAfterLastReset(o.created_at) && o.prep_status === 'CANCELLED'
       );
 
       root.innerHTML = `
